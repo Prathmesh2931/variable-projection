@@ -19,6 +19,7 @@ endmacro()
 
 add_varpro_bench(benchmark_schur     benchmark_schur.cpp)
 add_varpro_bench(benchmark_solver    benchmark_solver.cpp)
+add_varpro_bench(benchmark_three_way benchmark_three_way.cpp)
 add_varpro_bench(benchmark_precompute benchmark_precompute.cpp)
 
 message(STATUS "Configured benchmarks: benchmark_schur, benchmark_solver, benchmark_precompute")

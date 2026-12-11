@@ -69,14 +69,7 @@ namespace VarPro
   void Problem::addRelativePoseMeasurement(
       const RelativePoseMeasurement &rel_pose_measure)
   {
-    if (std::find(rel_pose_pose_measurements_.begin(),
-                  rel_pose_pose_measurements_.end(),
-                  rel_pose_measure) != rel_pose_pose_measurements_.end())
-    {
-      throw std::invalid_argument("Relative pose measurement already exists: " +
-                                  rel_pose_measure.first_id.string() + " -> " +
-                                  rel_pose_measure.second_id.string());
-    }
+    // Parallel edges allowed; triplet assembly sums them.
     rel_pose_pose_measurements_.push_back(rel_pose_measure);
     problem_data_up_to_date_ = false;
   }
@@ -1033,7 +1026,8 @@ namespace VarPro
     {
       return data_matrix_ * Y;
     }
-    else if (formulation_ == Formulation::Implicit)
+    else if (formulation_ == Formulation::Implicit ||
+             formulation_ == Formulation::AcceleratedVarPro)
     {
       Matrix QY = (Qmain_ * Y);
       Matrix P1 = TransOffDiagRed_.transpose() * Y;

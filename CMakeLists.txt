@@ -140,10 +140,60 @@ ${VARPRO_SOURCE_DIR}/StiefelProduct.cpp
 ${VARPRO_SOURCE_DIR}/ObliqueManifold.cpp
 )
 
+# >>> AcceleratedVarPro sources (vendored SPARSER-VarPro SE(3) prototype)
+set(ACCEL_VARPRO_PROTO_NAMES
+  sparser_varpro_se3_coefficients
+  sparser_varpro_se3_graph
+  sparser_varpro_se3_translation
+  sparser_varpro_se3_reduced
+  sparser_varpro_se3_g2o_dataset
+  sparser_varpro_se3_manifold
+  sparser_varpro_ptcg
+  sparser_varpro_se3_rtr
+  sparser_varpro_se3_preconditioner
+  sparser_varpro_se3_certificate
+)
+set(ACCEL_VARPRO_HDRS "")
+set(ACCEL_VARPRO_SRCS "")
+foreach(_accel_name IN LISTS ACCEL_VARPRO_PROTO_NAMES)
+  list(APPEND ACCEL_VARPRO_HDRS ${VARPRO_INCLUDE_DIR}/cora_symforce/${_accel_name}.hpp)
+  list(APPEND ACCEL_VARPRO_SRCS ${VARPRO_SOURCE_DIR}/accelerated_varpro/${_accel_name}.cpp)
+endforeach()
+list(APPEND VARPRO_HDRS ${ACCEL_VARPRO_HDRS})
+list(APPEND VARPRO_SRCS ${ACCEL_VARPRO_SRCS})
+
+# The prototype calls CHOLMOD directly (AMD probe -> METIS supernodal switch).
+find_path(ACCEL_VARPRO_CHOLMOD_INCLUDE_DIR cholmod.h PATH_SUFFIXES suitesparse REQUIRED)
+find_library(ACCEL_VARPRO_CHOLMOD_LIBRARY cholmod REQUIRED)
+find_library(ACCEL_VARPRO_METIS_LIBRARY metis)
+message(STATUS "AcceleratedVarPro: CHOLMOD ${ACCEL_VARPRO_CHOLMOD_LIBRARY} (METIS: ${ACCEL_VARPRO_METIS_LIBRARY})")
+# <<< AcceleratedVarPro sources
+# >>> AcceleratedVarPro adapter (Formulation::AcceleratedVarPro)
+list(APPEND VARPRO_HDRS
+  ${VARPRO_HDR_DIR}/AcceleratedVarPro.h
+  ${VARPRO_SOURCE_DIR}/accelerated_varpro/AcceleratedVarProBridge.h
+  ${VARPRO_SOURCE_DIR}/accelerated_varpro/PrototypeGlue.h
+)
+list(APPEND VARPRO_SRCS
+  ${VARPRO_SOURCE_DIR}/AcceleratedVarPro.cpp
+  ${VARPRO_SOURCE_DIR}/accelerated_varpro/AcceleratedVarProBridge.cpp
+  ${VARPRO_SOURCE_DIR}/accelerated_varpro/PrototypeGlue.cpp
+)
+# <<< AcceleratedVarPro adapter
+
 # The VARPRO library
 add_library(${PROJECT_NAME} SHARED ${VARPRO_HDRS} ${VARPRO_SRCS})
 target_include_directories(${PROJECT_NAME} PUBLIC ${VARPRO_INCLUDES} ${OPTIMIZATION_INCLUDE_DIR})
 target_link_libraries(${PROJECT_NAME} PUBLIC ILDL ${SPQR_LIBRARIES} ${BLAS_LIBRARIES} ${OPTIMIZATION_LIBRARIES} ${PRECONDITIONERS_LIBRARIES})
+
+# >>> AcceleratedVarPro link
+target_compile_definitions(${PROJECT_NAME} PUBLIC CORA_HAS_CHOLMOD=1)
+target_include_directories(${PROJECT_NAME} PUBLIC ${ACCEL_VARPRO_CHOLMOD_INCLUDE_DIR})
+target_link_libraries(${PROJECT_NAME} PUBLIC ${ACCEL_VARPRO_CHOLMOD_LIBRARY})
+if(ACCEL_VARPRO_METIS_LIBRARY)
+  target_link_libraries(${PROJECT_NAME} PUBLIC ${ACCEL_VARPRO_METIS_LIBRARY})
+endif()
+# <<< AcceleratedVarPro link
 
 if(OPENMP_FOUND)
 # Add additional compilation flags to enable OpenMP support

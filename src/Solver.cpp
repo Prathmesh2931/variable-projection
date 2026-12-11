@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <limits>
 #include <VarPro/Utils.h>
+#include <VarPro/AcceleratedVarPro.h>
 
 #include <Optimization/Base/Concepts.h>
 #include <Optimization/Riemannian/TNT.h>
@@ -43,6 +44,13 @@ namespace VarPro
         const std::optional<InstrumentationFunction> &user_function,
         bool verbose)
     {
+      // Formulation::AcceleratedVarPro bypasses TNT entirely: the vendored
+      // SPARSER-VarPro RTR solver + dual certificate (user_function is unused).
+      if (problem.getFormulation() == Formulation::AcceleratedVarPro)
+      {
+        return solveAcceleratedVarPro(problem, x0, verbose);
+      }
+
       // check that x0 has the right number of rows
       if (problem.getFormulation() == Formulation::Explicit ||
           problem.getFormulation() == Formulation::ExplicitVarPro)

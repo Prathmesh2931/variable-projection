@@ -58,6 +58,8 @@ std::string formulationToString(VarPro::Formulation formulation)
     return "Implicit";
   case VarPro::Formulation::Dense:
     return "Dense";
+  case VarPro::Formulation::AcceleratedVarPro:
+    return "AcceleratedVarPro";
   }
   throw std::runtime_error("Unknown formulation");
 }

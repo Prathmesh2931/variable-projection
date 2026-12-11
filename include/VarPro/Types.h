@@ -65,7 +65,13 @@ enum class Formulation {
   // that the operator application is a dense GEMM instead of the matrix-free
   // sparse triple product. Exists as a baseline: it is quadratic in memory
   // where Implicit is linear.
-  Dense
+  Dense,
+  // Translations marginalized out exactly as in Implicit (same variable
+  // layout and objective), but solved by the vendored SPARSER-VarPro SE(3)
+  // solver: RTR with the exact 4N x 4N Kronecker preconditioner (AMD->METIS
+  // supernodal switch), Eisenstat-Walker pTCG and a Y-deflated LOBPCG dual
+  // certificate. Pure SE(3) pose graphs only. See VarPro/AcceleratedVarPro.h.
+  AcceleratedVarPro
 };
 
 /** True for the formulations that marginalize the translations out, i.e. whose
@@ -75,7 +81,8 @@ enum class Formulation {
  * problem?" must use this predicate rather than comparing to
  * Formulation::Implicit. */
 inline bool isMarginalized(Formulation f) {
-  return f == Formulation::Implicit || f == Formulation::Dense;
+  return f == Formulation::Implicit || f == Formulation::Dense ||
+         f == Formulation::AcceleratedVarPro;
 }
 
 struct CertResults {

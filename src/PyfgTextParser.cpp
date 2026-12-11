@@ -623,6 +623,7 @@ namespace VarPro
   Matrix fromQuat(double qx, double qy, double qz, double qw)
   {
     Eigen::Quaterniond q(qw, qx, qy, qz);
+    q.normalize(); // non-unit q -> non-orthogonal R (PyFG stores ~7 digits)
     auto rot_mat = q.toRotationMatrix();
     // Not sure why we can't cast it directly?
     Matrix result(3, 3);
