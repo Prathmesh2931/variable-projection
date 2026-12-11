@@ -1,0 +1,7 @@
+dataset                       f*(referee)  certificate  lambda_min   cert_ms    rtr_ms
+parking-garage.g2o            1.262524428      SO3_OPT   7.755e-04     444.6   21553.1
+sphere2500.g2o             1687.005814282      SO3_OPT   3.937e-01      80.9     484.6
+torus3D.g2o               24227.045558382      SO3_OPT   7.809e-01     230.5     469.9
+cubicle.g2o                 717.125990742      SO3_OPT   1.366e-01     219.5    1450.4
+grid3D.g2o                84319.012081423      SO3_OPT   4.792e+00     700.2    2098.9
+rim.g2o                    5460.782730433       SDP_LB   7.847e-02    1165.4   12474.1

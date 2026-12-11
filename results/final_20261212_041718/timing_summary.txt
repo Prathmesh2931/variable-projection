@@ -1,0 +1,39 @@
+dataset          init   solver         config                    n  total_s  outer   inner   rel.gap  t@targets (s, median; '-' = not reached by all)   stops
+cubicle.g2o      odom   AccelVarPro    timing                    5    0.504      9      26   8.4e-08    0.332   0.414   0.456   Relative decrease tolerance reached
+cubicle.g2o      odom   CpuRTR         timing                    5    0.639      5      20   9.0e-09    0.401   0.401   0.511   relative_decrease
+cubicle.g2o      odom   TNT(Implicit)  timing                    5    0.791      6      37   3.6e-11    0.299   0.410   0.560   relative_decrease
+cubicle.g2o      random AccelVarPro    timing                    5    1.258     33      93   3.3e-08    0.947   1.065   1.193   Relative decrease tolerance reached
+cubicle.g2o      random CpuRTR         timing                    5    2.332     28     112   1.3e-09    1.880   2.050   2.174   relative_decrease
+cubicle.g2o      random TNT(Implicit)  timing                    5    2.388     32     112   3.4e-11    1.834   1.954   2.166   relative_decrease
+grid3D.g2o       odom   AccelVarPro    timing                    5    1.657     11      18   7.7e-08    1.385   1.473   1.564   Relative decrease tolerance reached
+grid3D.g2o       odom   CpuRTR         timing                    5    1.750      7      16   1.4e-10    1.157   1.351   1.545   relative_decrease
+grid3D.g2o       odom   TNT(Implicit)  timing                    5    1.638      8      14   3.2e-09    1.206   1.413   1.413   relative_decrease
+grid3D.g2o       random AccelVarPro    timing                    5    2.033     18      32   1.4e-08    1.615   1.789   1.940   Relative decrease tolerance reached
+grid3D.g2o       random CpuRTR         timing                    5    3.193     17      48   7.4e-11    2.429   2.595   2.924   relative_decrease
+grid3D.g2o       random TNT(Implicit)  timing                    5    2.812     18      29   2.2e-10    2.068   2.317   2.536   relative_decrease
+parking-garage.g2o odom   AccelVarPro    timing                    5    1.576     10     859   6.0e-08    0.155   0.317   1.052   Relative decrease tolerance reached
+parking-garage.g2o odom   CpuRTR         timing                    5    0.845      6     287   9.3e-07    0.158   0.329       -   relative_decrease
+parking-garage.g2o odom   TNT(Implicit)  timing                    5    0.781      6     372   1.2e-06    0.151   0.305       -   relative_decrease
+parking-garage.g2o random AccelVarPro    timing                    5   12.910    200    6653   5.6e-07    7.400   9.371  12.908   Relative decrease tolerance reached
+parking-garage.g2o random CpuRTR         timing                    5   26.452    294   11462   1.4e-05   12.516  21.977       -   relative_decrease
+parking-garage.g2o random TNT(Implicit)  timing                    5   27.121    323   12545   1.4e-05   13.037  22.596       -   relative_decrease
+rim.g2o          odom   AccelVarPro    timing                    5    3.773     22     202   1.5e-07    0.989   1.391   3.498   Relative decrease tolerance reached
+rim.g2o          odom   CpuRTR         timing                    5    7.501     12     250   1.3e-09    1.331   1.840   6.350   relative_decrease
+rim.g2o          odom   TNT(Implicit)  timing                    5    6.628     13     274   1.8e-10    1.263   1.773   5.507   relative_decrease
+rim.g2o          random AccelVarPro    timing                    5    8.011     52     424   5.0e-08    4.895   6.002   7.589   Relative decrease tolerance reached
+rim.g2o          random CpuRTR         timing                    5   11.696     42     357   3.4e-10    7.593   8.843  10.479   relative_decrease
+rim.g2o          random TNT(Implicit)  timing                    5   11.487     42     402   1.9e-10    6.414   9.067  10.043   relative_decrease
+sphere2500.g2o   odom   AccelVarPro    timing                    5    0.230     11      34   8.5e-09    0.143   0.165   0.206   Relative decrease tolerance reached
+sphere2500.g2o   odom   CpuRTR         timing                    5    0.303      7      26   1.0e-09    0.177   0.220   0.257   relative_decrease
+sphere2500.g2o   odom   TNT(Implicit)  timing                    5    0.357      8      41   9.1e-13    0.183   0.183   0.276   relative_decrease
+sphere2500.g2o   random AccelVarPro    timing                    5    0.375     21      60   3.9e-08    0.262   0.308   0.354   Relative decrease tolerance reached
+sphere2500.g2o   random CpuRTR         timing                    5    0.700     20      80   1.8e-09    0.521   0.598   0.647   relative_decrease
+sphere2500.g2o   random TNT(Implicit)  timing                    5    0.760     21      85   5.1e-12    0.553   0.617   0.672   relative_decrease
+torus3D.g2o      odom   AccelVarPro    timing                    5    0.320     11      14   1.8e-08    0.233   0.263   0.302   Relative decrease tolerance reached
+torus3D.g2o      odom   CpuRTR         timing                    5    0.498      7      10   8.9e-11    0.346   0.397   0.438   relative_decrease
+torus3D.g2o      odom   TNT(Implicit)  timing                    5    0.480      8      10   7.5e-10    0.305   0.362   0.418   relative_decrease
+torus3D.g2o      random AccelVarPro    timing                    5    0.420     18      24   1.8e-08    0.323   0.362   0.394   Relative decrease tolerance reached
+torus3D.g2o      random CpuRTR         timing                    5    0.796     14      27   2.7e-10    0.631   0.732   0.732   relative_decrease
+torus3D.g2o      random TNT(Implicit)  timing                    5    0.822     17      15   3.7e-10    0.629   0.674   0.739   relative_decrease
+
+targets: 0.01, 0.0001, 1e-06 (f* = best referee cost of that seed in that run, or --f-star if given)

@@ -6,6 +6,8 @@
  * Uses only the APIs declared in sparser_varpro_se3_rtr.hpp and
  * sparser_varpro_se3_certificate.hpp, plus the four glue calls.
  *
+ * v6: defaults gauge OFF, relative-decrease stop 1e-6 (matched to TNT/CpuRTR),
+ *     no saddle escape from a non-stationary point.
  * v5: ACCEL_VARPRO_GAUGE (pose-0 gauge on/off).
  * v4: pTCG defaults (cap 300, no forcing floor), M-norm trust region knobs,
  *     and a saddle escape along the certificate's min eigenvector.
@@ -208,7 +210,8 @@ namespace VarPro::accel
     // (M_bar + mu I)^-1 treats the global-rotation directions as nearly free
     // (gain ~1/mu), while the pinned pose makes them stiff, so P*H gets a bad
     // spectrum. 15_ptcg_spectrum.py on an ACCEL_VARPRO_PTCG_LOG file shows it.
-    if (envInt("ACCEL_VARPRO_GAUGE", 1) != 0)
+    // v6 default: no gauge (v5: parking 75 s -> 8.3 s, rim 1624 -> 760 inner).
+    if (envInt("ACCEL_VARPRO_GAUGE", 0) != 0)
       rtr.fixed_rotation_poses = {0}; // gauge Y_0 = [I_3, 0] (x0 is pre-aligned)
     else
       rtr.fixed_rotation_poses.clear();
@@ -227,7 +230,9 @@ namespace VarPro::accel
     // below 100*eps*|f| (unverifiable in double); optional TNT-style
     // relative-decrease stop (TNT/CpuRTR use 1e-6).
     rtr.precision_floor_factor = accelEnvDouble("ACCEL_VARPRO_PRECISION_FLOOR", 100.0);
-    rtr.relative_decrease_tolerance = accelEnvDouble("ACCEL_VARPRO_REL_DECREASE_TOL", 0.0);
+    // v6 default 1e-6 = the relative-decrease stop TNT and CpuRTR use (matched
+    // stopping for the benchmark). 0 polishes down to the gradient tolerance.
+    rtr.relative_decrease_tolerance = accelEnvDouble("ACCEL_VARPRO_REL_DECREASE_TOL", 1e-6);
     // v4 defaults from the v3 parking-garage diagnosis: the old cap of 100 inner
     // iterations and the 1e-4 forcing floor truncated 246/251 Newton steps
     // (251 outer / 35 s -> 12 outer / 2.3 s with 300 and 0).
@@ -317,6 +322,15 @@ namespace VarPro::accel
 
       if (c.certified_sdp_optimal || !(c.lambda_min < 0.0))
         break;
+      if (!c.stationary)
+      {
+        // v6: the certificate (and the escape direction) assume S*Y = 0. With
+        // the matched relative-decrease stop RTR can end before that holds.
+        std::cout << "[AcceleratedVarPro] certificate inconclusive: not stationary (rel "
+                  << c.relative_stationarity << " > 1e-6); rerun with "
+                     "ACCEL_VARPRO_REL_DECREASE_TOL=0 to certify" << std::endl;
+        break;
+      }
       if (escapes >= max_escapes)
       {
         std::cout << "[AcceleratedVarPro] certificate REJECT (lambda_min=" << c.lambda_min
