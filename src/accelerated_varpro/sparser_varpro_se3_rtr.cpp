@@ -463,7 +463,10 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
     const SparserSE3RTROptions& options) {
 
     validateOptions(options);
-    validateAnchors(problem, options.fixed_rotation_poses);
+    // v5: an empty anchor list means no gauge (ACCEL_VARPRO_GAUGE=0)
+    if (!options.fixed_rotation_poses.empty()) {
+        validateAnchors(problem, options.fixed_rotation_poses);
+    }
 
     if (options.stiefel_rank > 3) {
         return optimizeSparserSE3StiefelRTR(problem, initial_rotations, options);

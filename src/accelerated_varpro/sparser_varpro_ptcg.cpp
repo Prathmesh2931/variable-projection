@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -17,6 +19,9 @@
 //  * Both modes: H*s is accumulated during CG, so the extra Hessian product
 //    that was used for the model decrease at the end is gone.
 //  Default (variable unset or 0) keeps the original Euclidean behaviour.
+//  v5: ACCEL_VARPRO_PTCG_LOG=<file> appends one CSV row per CG iteration
+//      (alpha, beta -> Lanczos spectrum of the preconditioned Hessian;
+//      see 15_ptcg_spectrum.py). Off by default; no cost when unset.
 
 namespace cora_symforce {
 
@@ -29,6 +34,31 @@ bool sparserPTCGUsesPreconditionedNorm() {
 }
 
 namespace {
+
+// v5 CG log (ACCEL_VARPRO_PTCG_LOG). Rows:
+//   solve,k,alpha,beta,res_euclid,res_pnorm,curvature_over_dirsq,mnorm,radius
+// and one "solve,-1,...,status" row at exit.
+struct PTCGLog {
+    std::ofstream f;
+    std::mutex m;
+    long solve = -1;
+    bool on = false;
+    PTCGLog() {
+        const char* p = std::getenv("ACCEL_VARPRO_PTCG_LOG");
+        if (p != nullptr && *p != '\0') {
+            f.open(p, std::ios::out | std::ios::trunc);
+            on = static_cast<bool>(f);
+            if (on) {
+                f.precision(10);
+                f << "solve,k,alpha,beta,res_euclid,res_pnorm,curv_over_dirsq,mnorm,radius,status\n";
+            }
+        }
+    }
+};
+PTCGLog& ptcgLog() {
+    static PTCGLog log;
+    return log;
+}
 
 double dot(const Eigen::VectorXd& a, const Eigen::VectorXd& b) {
     return a.dot(b);
@@ -119,6 +149,20 @@ SparserSE2PTCGResult solveSparserSE2PTCG(
     }
 
     const bool mnorm = sparserPTCGUsesPreconditionedNorm() && static_cast<bool>(preconditioner);
+    PTCGLog& log = ptcgLog();
+    long solve_id = -1;
+    if (log.on) {
+        std::lock_guard<std::mutex> lk(log.m);
+        solve_id = ++log.solve;
+    }
+    auto logRow = [&](int k, double alpha_k, double beta_k, const Eigen::VectorXd& r,
+                      double rz_k, double curv_k, const char* status) {
+        if (!log.on) return;
+        std::lock_guard<std::mutex> lk(log.m);
+        log.f << solve_id << ',' << k << ',' << alpha_k << ',' << beta_k << ','
+              << r.norm() << ',' << std::sqrt(std::max(0.0, rz_k)) << ',' << curv_k << ','
+              << (mnorm ? 1 : 0) << ',' << radius << ',' << status << '\n';
+    };
     const Eigen::Index n = gradient.size();
 
     auto applyPreconditioner = [&](const Eigen::VectorXd& residual) {
@@ -179,6 +223,7 @@ SparserSE2PTCGResult solveSparserSE2PTCG(
     double sMs = 0.0;
     double sMp = 0.0;
     double pMp = rz;
+    double last_alpha = 0.0;  // v5 log: alpha of the last CG iteration
 
     for (int k = 0; k < options.max_iterations; ++k) {
         Hd = hessian_operator(direction);
@@ -186,6 +231,9 @@ SparserSE2PTCGResult solveSparserSE2PTCG(
 
         const double curvature = dot(direction, Hd);
         const double dir_sq = mnorm ? pMp : direction.squaredNorm();
+        // Rayleigh quotient in the P-geometry (curvature / ||p||_M^2) is only
+        // exact in M-norm mode; Euclidean mode logs curvature / ||p||^2.
+        const double curv_ratio = curvature / std::max(dir_sq, 1e-300);
 
         // Negative or numerically zero curvature: move to the boundary.
         if (curvature <= options.curvature_tolerance * dir_sq) {
@@ -206,6 +254,7 @@ SparserSE2PTCGResult solveSparserSE2PTCG(
         }
 
         const double alpha = rz / curvature;
+        last_alpha = alpha;
 
         bool hits_boundary = false;
         double sMs_candidate = 0.0;
@@ -268,6 +317,7 @@ SparserSE2PTCGResult solveSparserSE2PTCG(
         }
 
         const double beta = rz_new / rz;
+        logRow(k, alpha, beta, residual, rz_new, curv_ratio, "");
         if (mnorm) {
             sMp = beta * (sMp + alpha * pMp);
             pMp = rz_new + beta * beta * pMp;
@@ -280,6 +330,7 @@ SparserSE2PTCGResult solveSparserSE2PTCG(
         result.hit_iteration_limit = true;
         result.status = "maximum pTCG iterations reached";
     }
+    logRow(-1, last_alpha, 0.0, residual, rz, 0.0, result.status.c_str());
 
     result.step_norm = mnorm ? std::sqrt(std::max(0.0, sMs)) : result.step.norm();
 

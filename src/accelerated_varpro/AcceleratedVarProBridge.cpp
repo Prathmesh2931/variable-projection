@@ -6,6 +6,7 @@
  * Uses only the APIs declared in sparser_varpro_se3_rtr.hpp and
  * sparser_varpro_se3_certificate.hpp, plus the four glue calls.
  *
+ * v5: ACCEL_VARPRO_GAUGE (pose-0 gauge on/off).
  * v4: pTCG defaults (cap 300, no forcing floor), M-norm trust region knobs,
  *     and a saddle escape along the certificate's min eigenvector.
  */
@@ -202,7 +203,15 @@ namespace VarPro::accel
     rtr.gradient_tolerance = opt.gradient_tolerance;
     rtr.relative_gradient_tolerance = accelEnvDouble("ACCEL_VARPRO_REL_GRAD_TOL", 0.0);
     rtr.stiefel_rank = in.rank;
-    rtr.fixed_rotation_poses = {0}; // gauge Y_0 = [I_3, 0] (x0 is pre-aligned)
+    // v5: ACCEL_VARPRO_GAUGE=0 drops the pose-0 gauge, as VarPro's TNT does.
+    // Suspected cause of v4's parking max_iters exits: the preconditioner
+    // (M_bar + mu I)^-1 treats the global-rotation directions as nearly free
+    // (gain ~1/mu), while the pinned pose makes them stiff, so P*H gets a bad
+    // spectrum. 15_ptcg_spectrum.py on an ACCEL_VARPRO_PTCG_LOG file shows it.
+    if (envInt("ACCEL_VARPRO_GAUGE", 1) != 0)
+      rtr.fixed_rotation_poses = {0}; // gauge Y_0 = [I_3, 0] (x0 is pre-aligned)
+    else
+      rtr.fixed_rotation_poses.clear();
     rtr.minimum_radius = accelEnvDouble("ACCEL_VARPRO_MIN_RADIUS", rtr.minimum_radius);
     // V1.2 row-grouped spatial Kronecker operator + preconditioner
     rtr.use_regularized_cholesky_preconditioner = true;
@@ -345,7 +354,8 @@ namespace VarPro::accel
                 << " escapes=" << escapes
                 << " ptcg_max_iters=" << rtr.ptcg_options.max_iterations
                 << " ptcg_rel_tol_floor=" << rtr.ptcg_options.relative_tolerance
-                << " mnorm=" << (mnorm ? 1 : 0) << " radius0=" << rtr.initial_radius << "\n"
+                << " mnorm=" << (mnorm ? 1 : 0) << " radius0=" << rtr.initial_radius
+                << " gauge=" << (rtr.fixed_rotation_poses.empty() ? 0 : 1) << "\n"
                 << "  pTCG subproblems=" << prof.ptcg_subproblems
                 << " iters=" << prof.ptcg_total_iters << " exits: converged="
                 << prof.ptcg_exit_converged << " max_iters=" << prof.ptcg_exit_max_iters
