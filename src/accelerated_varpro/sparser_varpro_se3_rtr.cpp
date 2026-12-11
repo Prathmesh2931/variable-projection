@@ -9,6 +9,9 @@
 #include <utility>
 
 namespace cora_symforce {
+
+// v4: defined in sparser_varpro_ptcg.cpp (ACCEL_VARPRO_PTCG_MNORM)
+bool sparserPTCGUsesPreconditionedNorm();
 namespace {
 
 Eigen::VectorXd evaluateReducedResidual(
@@ -329,6 +332,9 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
         applyStiefelRotationGauge(step, options.fixed_rotation_poses, D);
 
         const double step_norm = step.norm();
+        // v4: trust-region bookkeeping in the norm pTCG used (M-norm if enabled)
+        const double tr_step_norm =
+            sparserPTCGUsesPreconditionedNorm() ? subproblem.step_norm : step_norm;
         if (step_norm <= std::numeric_limits<double>::epsilon() *
                              std::max(1.0, current_rotations.norm())) {
             result.status = "pTCG returned a numerically zero step";
@@ -366,8 +372,8 @@ SparserSE3RTRResult optimizeSparserSE3StiefelRTR(
 
         const double old_radius = radius;
         if (ratio < options.shrink_threshold) {
-            radius = std::max(options.minimum_radius, options.shrink_factor * std::min(radius, step_norm));
-        } else if (ratio > options.expansion_threshold && step_norm >= 0.8 * old_radius) {
+            radius = std::max(options.minimum_radius, options.shrink_factor * std::min(radius, tr_step_norm));
+        } else if (ratio > options.expansion_threshold && tr_step_norm >= 0.8 * old_radius) {
             radius = std::min(options.maximum_radius, options.expansion_factor * radius);
         }
 
@@ -699,6 +705,9 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
             step, options.fixed_rotation_poses);
 
         const double step_norm = step.norm();
+        // v4: trust-region bookkeeping in the norm pTCG used (M-norm if enabled)
+        const double tr_step_norm =
+            sparserPTCGUsesPreconditionedNorm() ? subproblem.step_norm : step_norm;
 
         if (step_norm <=
             std::numeric_limits<double>::epsilon() *
@@ -755,10 +764,10 @@ SparserSE3RTRResult optimizeSparserSE3RotationsRTR(
         if (ratio < options.shrink_threshold) {
             radius = std::max(
                 options.minimum_radius,
-                options.shrink_factor * std::min(radius, step_norm));
+                options.shrink_factor * std::min(radius, tr_step_norm));
 
         } else if (ratio > options.expansion_threshold &&
-                   step_norm >= 0.8 * old_radius) {
+                   tr_step_norm >= 0.8 * old_radius) {
 
             radius = std::min(
                 options.maximum_radius,

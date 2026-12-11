@@ -55,7 +55,7 @@ namespace VarPro::accel::glue
             problem,
             [&]() { const char* e = std::getenv("ACCEL_VARPRO_MAX_COND"); return (e && std::atof(e) > 0.0) ? std::atof(e) : 1e6; }(),
             cora_symforce::SparserSE3PreconditionerBackendMode::Auto,
-            50000000LL,
+            static_cast<long long>(VarPro::accel::accelEnvDouble("ACCEL_VARPRO_CHOLMOD_LNZ", 50000000.0)),
             1e-3));
     if (info)
     {

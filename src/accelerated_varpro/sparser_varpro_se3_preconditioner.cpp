@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <iostream>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -672,6 +674,14 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
         const bool should_use_cholmod =
             (backend_mode == SparserSE3PreconditionerBackendMode::ForceCholmod) ||
             (symbolic_lnz >= cholmod_lnz_threshold);
+        const bool v4_profile = [] {  // v4: backend diagnostics
+            const char* pv = std::getenv("ACCEL_VARPRO_PROFILE");
+            return pv != nullptr && std::atoi(pv) != 0;
+        }();
+        if (v4_profile && !should_use_cholmod) {
+            std::cout << "[precond] Eigen SimplicialLLT (AMD): amd_lnz=" << symbolic_lnz
+                      << " < cholmod_lnz_threshold=" << cholmod_lnz_threshold << std::endl;
+        }
 
         if (should_use_cholmod) {
             // Re-analyze with METIS nested dissection for large 3D graphs (cuts fill-in by 25-41%).
@@ -689,6 +699,13 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
             }
             result.uses_cholmod = true;
             result.cholmod_nnz = static_cast<long long>(holder->cm.lnz);
+            if (v4_profile) {
+                std::cout << "[precond] CHOLMOD: amd_lnz=" << symbolic_lnz
+                          << " final_lnz=" << result.cholmod_nnz << " ordering="
+                          << (holder->cm.method[0].ordering == CHOLMOD_METIS
+                                  ? "METIS" : "AMD (METIS not available in CHOLMOD)")
+                          << " supernodal=" << holder->factor->is_super << std::endl;
+            }
             result.cholmod_factor = std::move(holder);
             factored_without_simplicial = true;
         }

@@ -32,6 +32,9 @@ struct SparserSE3DualCertificateResult {
     double lambda_min = 0.0;
     double relative_lambda_min = 0.0;
     double eigenvector_residual = 0.0;
+    // v4: unit eigenvector for lambda_min (length 3N, orthogonal to range(Y));
+    // used by the bridge's saddle escape.
+    Eigen::VectorXd min_eigenvector;
 
     int lobpcg_iterations = 0;
     double certificate_ms = 0.0;

@@ -271,6 +271,17 @@ static Matrix odomX0(VarPro::Problem &ref, int p)
   Matrix X = Matrix::Zero(3 * N, p);
   for (int i = 0; i < N; ++i)
     X.block(3 * i, 0, 3, 3) = R[i].transpose();
+  // v4: zero columns 4..p are invariant under every solver's gradient,
+  // projection and retraction, so a padded start never leaves rank 3.
+  // Perturb them and re-project (ODOM_LIFT_EPS=0 restores the padded start).
+  const char *lift_env = std::getenv("ODOM_LIFT_EPS");
+  const double lift_eps = (lift_env && *lift_env) ? std::atof(lift_env) : 1e-2;
+  if (p > 3 && lift_eps > 0.0)
+  {
+    std::srand(12345u);
+    X.rightCols(p - 3) = lift_eps * Matrix::Random(3 * N, p - 3);
+    X = ref.projectToManifold(X);
+  }
   return X;
 }
 

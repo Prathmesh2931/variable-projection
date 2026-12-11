@@ -182,6 +182,7 @@ SparserSE3DualCertificateResult certifySparserSE3StiefelSolution(
 
         result.lambda_min = lmin;
         result.eigenvector_residual = res_norm;
+        result.min_eigenvector = x0;  // v4
         if (res_norm <= options.residual_tolerance) {
             break;
         }
