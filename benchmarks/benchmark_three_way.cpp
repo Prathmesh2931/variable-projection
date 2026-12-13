@@ -38,6 +38,9 @@
 #include <VarProGPU/MatrixFreeSchurOperator.h>
 #include <VarProGPU/RTRSolver.h>
 
+// v7bench: official SPARSER initializations (inits/rank<p>_init<k>.txt)
+#include "../examples/cpp/experiment_utils.hpp"
+
 #include <Eigen/Dense>
 
 #include <algorithm>
@@ -476,6 +479,7 @@ int main(int argc, char **argv)
   std::string targets_arg = "1e-2,1e-4,1e-6";
   int rank = 5, seeds = 1, cpurtr_max_outer = 500;
   double f_star_given = std::numeric_limits<double>::infinity();
+  std::string init_dir, init_file; // v7bench
   for (int i = 1; i < argc; ++i)
   {
     auto is = [&](const char *f) { return std::strcmp(argv[i], f) == 0 && i + 1 < argc; };
@@ -483,6 +487,8 @@ int main(int argc, char **argv)
     else if (is("--rank")) rank = std::atoi(argv[++i]);
     else if (is("--seeds")) seeds = std::atoi(argv[++i]);
     else if (is("--init")) init = argv[++i];
+    else if (is("--init-dir")) init_dir = argv[++i];
+    else if (is("--init-file")) { init_file = argv[++i]; init = "file"; }
     else if (is("--solvers")) solvers = argv[++i];
     else if (is("--csv")) csv_path = argv[++i];
     else if (is("--targets")) targets_arg = argv[++i];
@@ -491,9 +497,23 @@ int main(int argc, char **argv)
     else if (std::strcmp(argv[i], "--accel-no-cert") == 0) setenv("ACCEL_VARPRO_CERTIFY", "0", 1);
     else { std::cerr << "unknown/incomplete argument: " << argv[i] << "\n"; return 2; }
   }
-  if (init != "random" && init != "odom") { std::cerr << "--init must be random or odom\n"; return 2; }
+  if (init != "random" && init != "odom" && init != "official" && init != "file")
+  { std::cerr << "--init must be random, odom or official (or use --init-file)\n"; return 2; }
   const std::string pyfg = resolveInput(dataset_arg);
   if (pyfg.empty()) { std::cerr << "No .pyfg or .g2o found at: " << dataset_arg << "\n"; return 1; }
+  if (init == "official" && init_dir.empty())
+    init_dir = (fs::path(pyfg).parent_path() / "inits").string();
+  if (init == "file") seeds = 1;
+  // seed k (0-based) -> <init_dir>/rank<p>_init<k+1>.txt, exactly paper_experiments' naming
+  auto initPathFor = [&](int seed) -> std::string {
+    if (init == "file") return init_file;
+    return (fs::path(init_dir) / ("rank" + std::to_string(rank) + "_init" +
+                                  std::to_string(seed + 1) + ".txt")).string();
+  };
+  if (init == "official" || init == "file")
+    for (int s = 0; s < seeds; ++s)
+      if (!fs::exists(initPathFor(s)))
+      { std::cerr << "missing initialization file: " << initPathFor(s) << "\n"; return 1; }
 
   std::vector<double> targets;
   {
@@ -531,19 +551,35 @@ int main(int argc, char **argv)
              "referee_cost,f_star,stop";
       for (double e : targets) csv << ",t_gap_" << e;
       csv << ",accel_backend,accel_setup_ms,accel_rtr_ms,accel_cert_ms,accel_mu,accel_rejected,"
-             "accel_final_radius,accel_lambda_min,accel_certificate\n";
+             "accel_final_radius,accel_lambda_min,accel_certificate,"
+             "init_file,x0_cost_varpro,n_costs\n";
     }
   }
 
   for (int seed = 0; seed < seeds; ++seed)
   {
-    const Matrix x0 = (init == "odom") ? odomX0(ref, rank) : randomX0(ref, rank, seed);
+    const bool from_file = (init == "official" || init == "file");
+    const std::string init_label = from_file ? fs::path(initPathFor(seed)).filename().string()
+                                             : std::string("-");
+    // readInitializationFile() needs rank + formulation set on `ref` (done above);
+    // for Implicit it returns the 3N x p rotation block, rows 3i..3i+2 = R_i^T.
+    const Matrix x0 = from_file ? ref.projectToManifold(readInitializationFile(initPathFor(seed), ref))
+                      : (init == "odom") ? odomX0(ref, rank) : randomX0(ref, rank, seed);
+    // VarPro's own objective at x0, same convention as results.json "costs"[0]
+    const double x0_cost_varpro = ref.evaluateObjective(x0);
+    if (from_file)
+      std::cout << "\n[init] " << initPathFor(seed) << "  VarPro f(x0) = "
+                << std::setprecision(12) << x0_cost_varpro << std::setprecision(6) << "\n";
     std::cout << "\n--- seed " << seed << "  f(x0) = " << std::setprecision(10)
               << refereeCost(ref, x0) << "\n";
 
     std::vector<Run> runs;
     auto collect = [&](Run r) {
-      try { r.referee_cost = refereeCost(ref, g_last_x); }
+      try { r.referee_cost = refereeCost(ref, g_last_x);
+      if (const char* sf = std::getenv("ACCEL_SAVE_SOL_FILE"); sf && *sf && r.name == "AccelVarPro") {
+        Matrix Xf = (g_last_x.rows() == ref.rotAndRangeMatrixSize()) ? ref.getTranslationExplicitSolution(g_last_x) : g_last_x;
+        std::ofstream out(sf); out << std::setprecision(17) << Xf << "\n";
+      } }
       catch (const std::exception &e) { std::cerr << "referee failed: " << e.what() << "\n"; }
       runs.push_back(std::move(r));
     };
@@ -599,7 +635,8 @@ int main(int argc, char **argv)
             << std::setprecision(15) << r.internal_cost << ',' << r.referee_cost << ',' << f_star
             << ',' << r.stop << std::setprecision(6);
         for (double tg : tgap) csv << ',' << tg;
-        csv << r.accel_csv << '\n' << std::flush;
+        csv << r.accel_csv << ',' << init_label << ',' << std::setprecision(15)
+            << x0_cost_varpro << ',' << r.f.size() << std::setprecision(6) << '\n' << std::flush;
       }
     }
   }
