@@ -26,12 +26,12 @@ Dependencies: C++17 (GCC 11–14 / Clang), CMake >= 3.16, Eigen 3.4.0, SuiteSpar
 
     # Pass A: certified reference f* -> reference_certificate.csv
     OPENBLAS_NUM_THREADS=4 ACCEL_VARPRO_GRAD_TOL=1e-6 ACCEL_VARPRO_REL_DECREASE_TOL=0 \
-      ./build/benchmarks/benchmark_three_way --dataset /path/to/sphere2500.g2o \
+      ./build/bin/benchmark_three_way --dataset /path/to/sphere2500.g2o \
       --init odom --seeds 1 --rank 5 --solvers accel --csv reference_certificate.csv
 
     # Pass B: 5-seed matched-stop timing -> timing.csv
     OPENBLAS_NUM_THREADS=4 ACCEL_VARPRO_GRAD_TOL=1e-6 ACCEL_VARPRO_REL_DECREASE_TOL=1e-6 \
-      ./build/benchmarks/benchmark_three_way --dataset /path/to/sphere2500.g2o \
+      ./build/bin/benchmark_three_way --dataset /path/to/sphere2500.g2o \
       --init random --seeds 5 --rank 5 --solvers tnt,cpurtr,accel --accel-no-cert --csv timing.csv
 
 ## Frozen Runtime Defaults (`ACCEL_VARPRO_*`)
@@ -42,3 +42,36 @@ Dependencies: C++17 (GCC 11–14 / Clang), CMake >= 3.16, Eigen 3.4.0, SuiteSpar
 - `ACCEL_VARPRO_CHOLMOD_LNZ=0` (force CHOLMOD + METIS)
 - `ACCEL_VARPRO_GRAD_TOL=1e-6`, `ACCEL_VARPRO_REL_DECREASE_TOL=1e-6`
 - `ACCEL_VARPRO_SADDLE_ESCAPES=2`, `ACCEL_VARPRO_FORCING_MAX=0.35`, `ACCEL_VARPRO_PRECISION_FLOOR=100`
+
+## Installing Dependencies on Ubuntu (22.04 / 24.04)
+
+    sudo apt-get update && sudo apt-get install -y \
+      build-essential cmake git pkg-config \
+      libeigen3-dev libsuitesparse-dev libmetis-dev libopenblas-dev
+
+## Reproducing via Docker (Linux Host)
+
+Build the image **on the target host** so `-march=native` compiles for your CPU (avoid Docker Desktop on macOS/Windows for timing runs):
+
+    docker build -t sparser-accel:latest .
+    mkdir -p results/docker_run
+
+    # Quick check using built-in dataset:
+    docker run --rm -v "$(pwd)/results/docker_run:/out" \
+      sparser-accel:latest --dataset examples/data/smallGrid3D.pyfg \
+      --init random --seeds 1 --rank 5 --solvers tnt,cpurtr,accel --accel-no-cert \
+      --csv /out/smoke_timing.csv
+
+    # Pass A: certified reference f* -> reference_certificate.csv
+    docker run --rm -e ACCEL_VARPRO_REL_DECREASE_TOL=0 \
+      -v /path/to/datasets:/data:ro -v "$(pwd)/results/docker_run:/out" \
+      sparser-accel:latest --dataset /data/sphere2500.g2o \
+      --init odom --seeds 1 --rank 5 --solvers accel \
+      --csv /out/reference_certificate.csv
+
+    # Pass B: 5-seed matched-stop timing -> timing.csv (add --cpuset-cpus="0,2,4,6" on hybrid Intel CPUs)
+    docker run --rm \
+      -v /path/to/datasets:/data:ro -v "$(pwd)/results/docker_run:/out" \
+      sparser-accel:latest --dataset /data/sphere2500.g2o \
+      --init random --seeds 5 --rank 5 --solvers tnt,cpurtr,accel --accel-no-cert \
+      --csv /out/timing.csv
