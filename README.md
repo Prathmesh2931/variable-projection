@@ -58,7 +58,7 @@ Build the image **on the target host** so `-march=native` compiles for your CPU 
 
     # Quick check using built-in dataset:
     docker run --rm -v "$(pwd)/results/docker_run:/out" \
-      sparser-accel:latest --dataset examples/data/smallGrid3D.pyfg \
+      sparser-accel:latest --dataset  \
       --init random --seeds 1 --rank 5 --solvers tnt,cpurtr,accel --accel-no-cert \
       --csv /out/smoke_timing.csv
 
