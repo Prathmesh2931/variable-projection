@@ -57,21 +57,21 @@ Build the image **on the target host** so `-march=native` compiles for your CPU 
     mkdir -p results/docker_run
 
     # Quick check using built-in dataset:
-    docker run --rm -v "$(pwd)/results/docker_run:/out" \
+    docker run --rm -v /path/to/datasets:/data:ro -v "$(pwd)/results/docker_run:/out" \
       sparser-accel:latest --dataset  \
       --init random --seeds 1 --rank 5 --solvers tnt,cpurtr,accel --accel-no-cert \
       --csv /out/smoke_timing.csv
 
     # Pass A: certified reference f* -> reference_certificate.csv
     docker run --rm -e ACCEL_VARPRO_REL_DECREASE_TOL=0 \
-      -v /path/to/datasets:/data:ro -v "$(pwd)/results/docker_run:/out" \
+      -v /path/to/datasets:/data:ro -v /path/to/datasets:/data:ro -v "$(pwd)/results/docker_run:/out" \
       sparser-accel:latest --dataset /data/sphere2500.g2o \
       --init odom --seeds 1 --rank 5 --solvers accel \
       --csv /out/reference_certificate.csv
 
     # Pass B: 5-seed matched-stop timing -> timing.csv (add --cpuset-cpus="0,2,4,6" on hybrid Intel CPUs)
     docker run --rm \
-      -v /path/to/datasets:/data:ro -v "$(pwd)/results/docker_run:/out" \
+      -v /path/to/datasets:/data:ro -v /path/to/datasets:/data:ro -v "$(pwd)/results/docker_run:/out" \
       sparser-accel:latest --dataset /data/sphere2500.g2o \
       --init random --seeds 5 --rank 5 --solvers tnt,cpurtr,accel --accel-no-cert \
       --csv /out/timing.csv
