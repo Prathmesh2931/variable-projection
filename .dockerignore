@@ -1,6 +1,4 @@
 build/
-build-*/
 results/
-*.log
-*.pre_v7bench
-.git/
+data/
+**/*.pre_*
