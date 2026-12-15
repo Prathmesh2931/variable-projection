@@ -19,7 +19,7 @@ RUN git config --global --add safe.directory /workspace/variable-projection
 RUN test -f libs/Optimization/CMakeLists.txt && test -f libs/Preconditioners/CMakeLists.txt \
     || (echo "libs/ submodules missing: run 'git submodule update --init --recursive' on the host" && exit 1)
 
-RUN cmake -S . -B build \
+RUN git apply --directory=libs/Optimization patches/optimization_lean_tnt.patch && cmake -S . -B build \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_CXX_FLAGS="-include cstdint" && \
     cmake --build build -j"$(nproc)" \

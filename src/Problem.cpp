@@ -12,6 +12,8 @@
 #include <VarPro/Problem.h>
 #include <VarPro/Utils.h>
 #include <Optimization/LinearAlgebra/LOBPCG.h>
+#include <Eigen/Eigenvalues> // lean-tnt (leanRetract)
+#include <Eigen/SVD>
 
 #include <algorithm>
 #include <chrono>
@@ -1345,6 +1347,100 @@ namespace VarPro
   Matrix Problem::retract(const Matrix &Y, const Matrix &V) const
   {
     return projectToManifold(Y + V);
+  }
+
+  // ---------------------------------------------------------------------------
+  // lean-tnt kernels
+  //
+  // In the solver the variable is stored as (d*n) x p, so pose i is the d x p
+  // row block Y_i = Y.middleRows(i*d, d). The StiefelProduct class works on the
+  // transposed p x (d*n) layout, which is why the normal code transposes
+  // everything before and after. Here we just work on the row blocks.
+
+  // small fixed-max-size matrix so the per-pose temporaries live on the stack
+  using SmallMat = Eigen::Matrix<Scalar, Eigen::Dynamic, Eigen::Dynamic, 0, 3, 3>;
+
+  bool Problem::canUseLeanKernels() const
+  {
+    return !manifolds_.use_scaled_stiefel_ && numRangeMeasurements() == 0;
+  }
+
+  Scalar Problem::leanObjective(const Matrix &Y, Matrix &QY) const
+  {
+    checkUpToDate();
+    QY = dataMatrixProduct(Y);
+    // 0.5 * trace(Y^T Q Y) without making the p x p matrix
+    return 0.5 * Y.cwiseProduct(QY).sum();
+  }
+
+  Matrix Problem::leanHessianVectorProduct(const Matrix &Y,
+                                           const Matrix &NablaF_Y,
+                                           const Matrix &Ydot) const
+  {
+    if (!canUseLeanKernels())
+      return Riemannian_Hessian_vector_product(Y, NablaF_Y, Ydot);
+
+    Matrix H = dataMatrixProduct(Ydot);
+
+    // Same formula as Riemannian_Hessian_vector_product, written per row block.
+    // With G = NablaF_Y and V = Ydot, for every pose i:
+    //   S_i   = sym(Y_i G_i^T)                (d x d)
+    //   W_i   = (Q V)_i - S_i V_i
+    //   out_i = W_i - sym(W_i Y_i^T) Y_i      (projection onto the tangent space)
+    // Rows after the rotations (translations in Explicit) are left as they are,
+    // like in the original function.
+    const int d = dim_;
+    SmallMat S(d, d), T(d, d);
+    for (int i = 0; i < numPoses(); ++i)
+    {
+      const auto Yi = Y.middleRows(i * d, d);
+      auto Hi = H.middleRows(i * d, d);
+
+      S.noalias() = Yi * NablaF_Y.middleRows(i * d, d).transpose();
+      S = (0.5 * (S + S.transpose())).eval();
+      Hi.noalias() -= S * Ydot.middleRows(i * d, d);
+
+      T.noalias() = Hi * Yi.transpose();
+      T = (0.5 * (T + T.transpose())).eval();
+      Hi.noalias() -= T * Yi;
+    }
+    return H;
+  }
+
+  Matrix Problem::leanRetract(const Matrix &Y, const Matrix &V) const
+  {
+    if (!canUseLeanKernels())
+      return retract(Y, V);
+
+    Matrix X = Y + V;
+
+    // Closest point on St(d, p) to a d x p block A is (A A^T)^(-1/2) A.
+    // This is exactly U V^T from the thin SVD A = U S V^T, but we only need the
+    // eigen-decomposition of the d x d matrix A A^T.
+    // After a retraction step A A^T = I + V_i V_i^T, so it is never close to
+    // singular. We still keep the SVD as a backup just in case.
+    const int d = dim_;
+    SmallMat AAt(d, d), W(d, d);
+    Eigen::SelfAdjointEigenSolver<SmallMat> eig(d);
+    for (int i = 0; i < numPoses(); ++i)
+    {
+      auto Ai = X.middleRows(i * d, d);
+      AAt.noalias() = Ai * Ai.transpose();
+      eig.compute(AAt);
+      const auto &lam = eig.eigenvalues();
+
+      if (eig.info() != Eigen::Success || lam.minCoeff() <= 1e-10 * lam.maxCoeff())
+      {
+        Eigen::JacobiSVD<Matrix> svd(Matrix(Ai), Eigen::ComputeThinU | Eigen::ComputeThinV);
+        Ai = svd.matrixU() * svd.matrixV().transpose();
+        continue;
+      }
+
+      W.noalias() = eig.eigenvectors() * lam.cwiseSqrt().cwiseInverse().asDiagonal() *
+                    eig.eigenvectors().transpose();
+      Ai = (W * Ai).eval();
+    }
+    return X;
   }
 
   int Problem::getDataMatrixSize() const

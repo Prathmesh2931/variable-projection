@@ -192,9 +192,17 @@ namespace VarPro::accel
     // ---- setup: reduced problem + one 4N x 4N Kronecker factorization ------
     const auto t_setup = Clock::now();
     const auto reduced = glue::buildReducedProblem(in);
+    const double reduced_ms = msSince(t_setup);  // accel-setup-v9
     glue::PreconditionerInfo pinfo;
     const auto precon = glue::buildRowGroupedPreconditioner(*reduced, in.rank, &pinfo);
     out.setup_ms = msSince(t_setup);
+    if (envInt("ACCEL_VARPRO_PROFILE", 0) != 0)
+    {
+      // reduced = graph assembly + translation factor + Qc/B (see [setup:reduced])
+      std::cout << "[setup:bridge] reduced problem " << reduced_ms << " ms, preconditioner "
+                << (out.setup_ms - reduced_ms) << " ms, total " << out.setup_ms << " ms"
+                << std::endl;
+    }
     out.backend = pinfo.backend;
 
     // ---- RTR ----------------------------------------------------------------

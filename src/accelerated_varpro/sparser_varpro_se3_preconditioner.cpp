@@ -8,6 +8,9 @@
 #endif
 
 #include <algorithm>
+#include <chrono>  // accel-setup-v9
+#include <cstdlib>
+#include <iostream>
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
@@ -17,6 +20,38 @@
 #include <vector>
 
 namespace cora_symforce {
+
+namespace {
+// accel-setup-v9: small helpers for the setup timers and switches
+bool setupEnvFlag(const char* name, bool default_value) {
+    const char* s = std::getenv(name);
+    if (s == nullptr || *s == '\0') return default_value;
+    return std::atoi(s) != 0;
+}
+
+// Prints how long each setup step took (only with ACCEL_VARPRO_PROFILE=1).
+// lap() prints the time since the previous lap.
+struct SetupLapTimer {
+    const char* tag;
+    bool on;
+    std::chrono::steady_clock::time_point last;
+
+    explicit SetupLapTimer(const char* t)
+        : tag(t),
+          on(setupEnvFlag("ACCEL_VARPRO_PROFILE", false)),
+          last(std::chrono::steady_clock::now()) {}
+
+    void lap(const char* what) {
+        const auto now = std::chrono::steady_clock::now();
+        if (on) {
+            std::cout << "[setup:" << tag << "] " << what << " "
+                      << std::chrono::duration<double, std::milli>(now - last).count()
+                      << " ms" << std::endl;
+        }
+        last = now;
+    }
+};
+}  // namespace
 
 #ifdef CORA_HAS_CHOLMOD
 struct CholmodFactorHolder {
@@ -49,6 +84,7 @@ struct CholmodSolveWorkspace {
     struct RankSlot {
         int rows = 0;
         int cols = 0;
+        int dtype = CHOLMOD_DOUBLE;  // CHOLMOD_SINGLE for the float factor
         cholmod_dense* B = nullptr;
         cholmod_dense* X = nullptr;
         cholmod_dense* Ywork = nullptr;
@@ -76,20 +112,21 @@ struct CholmodSolveWorkspace {
         }
     }
 
-    RankSlot& acquire(int nfull, int D) {
+    RankSlot& acquire(int nfull, int D, int dtype = CHOLMOD_DOUBLE) {
         RankSlot& s = slots[D - 3];
-        if (s.B == nullptr || s.rows != nfull || s.cols != D) {
+        if (s.B == nullptr || s.rows != nfull || s.cols != D || s.dtype != dtype) {
             if (s.B != nullptr) cholmod_free_dense(&s.B, &cm);
             if (s.X != nullptr) cholmod_free_dense(&s.X, &cm);
             if (s.Ywork != nullptr) cholmod_free_dense(&s.Ywork, &cm);
             if (s.Ework != nullptr) cholmod_free_dense(&s.Ework, &cm);
             s.rows = nfull;
             s.cols = D;
+            s.dtype = dtype;
             s.B = cholmod_allocate_dense(
                 static_cast<std::size_t>(nfull),
                 static_cast<std::size_t>(D),
                 static_cast<std::size_t>(nfull),
-                CHOLMOD_REAL,
+                CHOLMOD_REAL + dtype,  // xtype + dtype (CHOLMOD 5 style)
                 &cm);
         }
         return s;
@@ -533,8 +570,10 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
             "SE3 row-grouped preconditioner: condition-number target must exceed one.");
     }
 
+    SetupLapTimer timer("precond");
     const SparseMatrix& Ac = problem.Ac;
     const SparseMatrix Af = problem.translation.C * problem.translation.R;
+    timer.lap("Af = C*R");
     const int n = problem.translation.num_poses;
     const int m = problem.translation.num_edges;
 
@@ -581,13 +620,23 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
     SparseMatrix A_bar(nrows_bar, nfull_bar);
     A_bar.setFromTriplets(triplets.begin(), triplets.end());
     A_bar.makeCompressed();
+    timer.lap("A_bar extraction");
+
+    const bool setup_fast = setupEnvFlag("ACCEL_VARPRO_SETUP_FAST", true);
+    const bool use_float = setupEnvFlag("ACCEL_VARPRO_PRECOND_FLOAT", false);
 
     // M_bar = A_bar^T A_bar (4N x 4N).
     SparseMatrix M_bar = A_bar.transpose() * A_bar;
-    SparseMatrix Mt_bar = M_bar.transpose();
-    M_bar = M_bar + Mt_bar;
-    M_bar *= 0.5;
+    timer.lap("M_bar = A_bar^T A_bar");
+    if (!setup_fast) {
+        // A^T A is symmetric already and the factorizations below only read one
+        // triangle, so this is only kept to get the old numbers back
+        SparseMatrix Mt_bar = M_bar.transpose();
+        M_bar = M_bar + Mt_bar;
+        M_bar *= 0.5;
+    }
     M_bar.makeCompressed();
+    timer.lap(setup_fast ? "symmetrize (skipped)" : "symmetrize");
 
     // Exact same Gershgorin bound as full 12N matrix.
     Eigen::VectorXd row_sums = Eigen::VectorXd::Zero(nfull_bar);
@@ -619,6 +668,7 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
         M_bar.coeffRef(i, i) += mu;
     }
     M_bar.makeCompressed();
+    timer.lap("Gershgorin bound + mu");
 
     SparserSE3RowGroupedCholeskyPreconditioner result;
     bool factored_without_simplicial = false;
@@ -664,7 +714,35 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
         A.sorted = 1;
         A.packed = 1;
 
+        // ACCEL_VARPRO_PRECOND_FLOAT=1: give CHOLMOD a float copy of the values,
+        // then the factor (and the solves) are single precision.
+        // The vector has to live until cholmod_factorize is done.
+        std::vector<float> M_upper_float;
+        if (use_float) {
+#if CHOLMOD_MAIN_VERSION >= 5
+            M_upper_float.assign(M_upper.valuePtr(), M_upper.valuePtr() + M_upper.nonZeros());
+            A.x = M_upper_float.data();
+            A.dtype = CHOLMOD_SINGLE;
+#else
+            throw std::runtime_error(
+                "ACCEL_VARPRO_PRECOND_FLOAT=1 needs CHOLMOD 5 (SuiteSparse 7) for single precision.");
+#endif
+        }
+
+        // If we already know CHOLMOD will be used (ForceCholmod, or the lnz
+        // threshold is <= 0 like in our runs), let CHOLMOD pick the ordering in
+        // one analyze call. nmethods = 0 is CHOLMOD's default: it tries AMD and
+        // only goes to METIS when AMD gives a lot of fill (that is grid3D).
+        // Before we always did an AMD analyze and then a METIS analyze.
+        const bool one_analyze =
+            setup_fast &&
+            (backend_mode == SparserSE3PreconditionerBackendMode::ForceCholmod ||
+             cholmod_lnz_threshold <= 0);
+        if (one_analyze) {
+            holder->cm.nmethods = 0;
+        }
         holder->factor = cholmod_analyze(&A, &holder->cm);
+        timer.lap(one_analyze ? "CHOLMOD analyze (CHOLMOD picks ordering)" : "CHOLMOD analyze (AMD)");
         if (holder->factor == nullptr || holder->cm.status != CHOLMOD_OK) {
             throw std::runtime_error(
                 "SE3 row-grouped preconditioner: CHOLMOD symbolic analysis failed.");
@@ -685,24 +763,35 @@ buildSparserSE3RowGroupedCholeskyPreconditioner(
 
         if (should_use_cholmod) {
             // Re-analyze with METIS nested dissection for large 3D graphs (cuts fill-in by 25-41%).
-            auto metis_holder = std::make_shared<CholmodFactorHolder>();
-            metis_holder->cm.method[0].ordering = CHOLMOD_METIS;
-            metis_holder->factor = cholmod_analyze(&A, &metis_holder->cm);
-            if (metis_holder->factor != nullptr && metis_holder->cm.status == CHOLMOD_OK) {
-                holder = std::move(metis_holder);
+            if (!one_analyze) {
+                auto metis_holder = std::make_shared<CholmodFactorHolder>();
+                metis_holder->cm.method[0].ordering = CHOLMOD_METIS;
+                metis_holder->factor = cholmod_analyze(&A, &metis_holder->cm);
+                if (metis_holder->factor != nullptr && metis_holder->cm.status == CHOLMOD_OK) {
+                    holder = std::move(metis_holder);
+                }
+                timer.lap("CHOLMOD analyze (METIS)");
             }
 
             cholmod_factorize(&A, holder->factor, &holder->cm);
+            timer.lap(use_float ? "CHOLMOD factorize (float)" : "CHOLMOD factorize");
             if (holder->cm.status != CHOLMOD_OK) {
                 throw std::runtime_error(
                     "SE3 row-grouped preconditioner: CHOLMOD numeric factorization failed.");
             }
             result.uses_cholmod = true;
             result.cholmod_nnz = static_cast<long long>(holder->cm.lnz);
+            if (timer.on) {
+                const int ord = holder->factor->ordering;
+                std::cout << "[setup:precond] ordering="
+                          << (ord == CHOLMOD_METIS ? "METIS" : (ord == CHOLMOD_AMD ? "AMD" : "other"))
+                          << " nnz(L)=" << result.cholmod_nnz
+                          << " float=" << (use_float ? 1 : 0) << std::endl;
+            }
             if (v4_profile) {
                 std::cout << "[precond] CHOLMOD: amd_lnz=" << symbolic_lnz
                           << " final_lnz=" << result.cholmod_nnz << " ordering="
-                          << (holder->cm.method[0].ordering == CHOLMOD_METIS
+                          << (holder->factor->ordering == CHOLMOD_METIS
                                   ? "METIS" : "AMD (METIS not available in CHOLMOD)")
                           << " supernodal=" << holder->factor->is_super << std::endl;
             }
@@ -900,13 +989,23 @@ Eigen::VectorXd applyRowGroupedCholmodRankDImpl(
         workspace.cholmod_workspace = std::make_shared<CholmodSolveWorkspace>();
     }
     auto& ws = *workspace.cholmod_workspace;
-    auto& slot = ws.acquire(nfull, D);
+    // the factor is float when it was built with ACCEL_VARPRO_PRECOND_FLOAT=1
+    const bool is_float = precond.cholmod_factor->factor->dtype == CHOLMOD_SINGLE;
+    auto& slot = ws.acquire(nfull, D, is_float ? CHOLMOD_SINGLE : CHOLMOD_DOUBLE);
 
-    Eigen::Map<Eigen::MatrixXd> B_map(
-        static_cast<double*>(slot.B->x), nfull, D);
-    B_map.topRows(nc) =
-        Eigen::Map<const PrecondRowMatrix<D>>(rhs.data(), nc, D);
-    B_map.bottomRows(nposes).setZero();
+    if (is_float) {
+        Eigen::Map<Eigen::MatrixXf> B_map(
+            static_cast<float*>(slot.B->x), nfull, D);
+        B_map.topRows(nc) =
+            Eigen::Map<const PrecondRowMatrix<D>>(rhs.data(), nc, D).template cast<float>();
+        B_map.bottomRows(nposes).setZero();
+    } else {
+        Eigen::Map<Eigen::MatrixXd> B_map(
+            static_cast<double*>(slot.B->x), nfull, D);
+        B_map.topRows(nc) =
+            Eigen::Map<const PrecondRowMatrix<D>>(rhs.data(), nc, D);
+        B_map.bottomRows(nposes).setZero();
+    }
 
     cholmod_solve2(
         CHOLMOD_A,
@@ -924,6 +1023,19 @@ Eigen::VectorXd applyRowGroupedCholmodRankDImpl(
             "SE3 row-grouped CHOLMOD preconditioner RankD: solve failed.");
     }
 
+    Eigen::VectorXd out(D * nc);
+    if (is_float) {
+        Eigen::Map<const Eigen::MatrixXf> Xf_map(
+            static_cast<const float*>(slot.X->x), nfull, D);
+        if (!Xf_map.allFinite()) {
+            throw std::runtime_error(
+                "SE3 row-grouped CHOLMOD preconditioner RankD: non-finite solution (float).");
+        }
+        Eigen::Map<PrecondRowMatrix<D>>(out.data(), nc, D) =
+            Xf_map.topRows(nc).template cast<double>();
+        return out;
+    }
+
     Eigen::Map<const Eigen::MatrixXd> X_map(
         static_cast<const double*>(slot.X->x), nfull, D);
     if (!X_map.allFinite()) {
@@ -931,7 +1043,6 @@ Eigen::VectorXd applyRowGroupedCholmodRankDImpl(
             "SE3 row-grouped CHOLMOD preconditioner RankD: non-finite solution.");
     }
 
-    Eigen::VectorXd out(D * nc);
     Eigen::Map<PrecondRowMatrix<D>>(out.data(), nc, D) = X_map.topRows(nc);
     return out;
 #else

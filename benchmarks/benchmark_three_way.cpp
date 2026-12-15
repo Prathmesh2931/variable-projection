@@ -46,7 +46,9 @@ static void applyPrecond(VarPro::Problem &prob)
 {
   // jacobi/none are applied inside Solver.cpp (VARPRO_TNT_PRECON); the Problem
   // then only builds the cheap Jacobi diagonal, so setup is not charged for a factor.
-  const bool in_solver = g_precond == "jacobi" || g_precond == "none";
+  // lean-tnt: chol32/chol64 are also built inside Solver.cpp
+  const bool in_solver = g_precond == "jacobi" || g_precond == "none" ||
+                         g_precond == "chol32" || g_precond == "chol64";
   setenv("VARPRO_TNT_PRECON", in_solver ? g_precond.c_str() : "default", 1);
   if (g_precond == "block")
     prob.setPreconditioner(VarPro::Preconditioner::BlockCholesky);
@@ -56,7 +58,7 @@ static void applyPrecond(VarPro::Problem &prob)
     prob.setPreconditioner(VarPro::Preconditioner::RegularizedCholesky);
   else
   {
-    std::cerr << "--precond must be regchol, block, jacobi or none\n";
+    std::cerr << "--precond must be regchol, block, jacobi, none, chol32 or chol64\n";
     std::exit(2);
   }
 }
@@ -396,7 +398,7 @@ static Matrix padForFormulation(const VarPro::Problem &prob, const Matrix &x0)
 static Run runTNT(const std::string &pyfg, int p, const Matrix &x0, VarPro::Formulation form)
 {
   Run r;
-  r.name = "TNT(" + formName(form) + (g_precond == "regchol" ? std::string() : "," + g_precond) + ")";
+  r.name = "TNT(" + formName(form) + (g_precond == "regchol" ? std::string() : "+" + g_precond) + ")";
   VarPro::Problem prob = VarPro::parsePyfgTextToProblem(pyfg);
   applyPrecond(prob);
   auto t0 = Clock::now();
@@ -407,6 +409,11 @@ static Run runTNT(const std::string &pyfg, int p, const Matrix &x0, VarPro::Form
   auto t1 = Clock::now();
   auto res = VarPro::solveProblem(prob, padForFormulation(prob, x0), false);
   r.solve_s = secSince(t1);
+  // lean-tnt: chol32/chol64 build their factor inside solveProblem. Count it as
+  // setup (where regchol's factor is) so Total and t@eps stay comparable.
+  const double pc_build = VarPro::lastPreconditionerBuildSeconds();
+  r.setup_s += pc_build;
+  r.solve_s -= pc_build;
   r.outer = static_cast<int>(res.inner_iterations.size());
   r.inner = std::accumulate(res.inner_iterations.begin(), res.inner_iterations.end(), 0L);
   r.internal_cost = res.f;

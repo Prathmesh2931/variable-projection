@@ -12,6 +12,13 @@
 #include <Optimization/Base/Concepts.h>
 #include <Optimization/Riemannian/TNT.h>
 
+// lean-tnt: chol32 / chol64 preconditioner talks to CHOLMOD directly
+#include <Optimization/LinearAlgebra/LOBPCG.h>
+#include <cholmod.h>
+#include <cstring>
+#include <memory>
+#include <vector>
+
 void printIfVerbose(bool verbose, std::string msg)
 {
   if (verbose)
@@ -78,6 +85,228 @@ namespace VarPro
       value = std::atof(s);
       return true;
     }
+
+    // lean-tnt: which of the "lean" changes are on (VARPRO_TNT_LEAN)
+    struct LeanOptions
+    {
+      bool pg = false;      // reuse P(grad)
+      bool hs = false;      // reuse H*h from STPCG for the model decrease
+      bool obj = false;     // keep Q*Y from f(Y) for the gradient
+      bool hvp = false;     // row-block Hessian-vector product
+      bool retract = false; // eigen-based retraction
+      bool metric = false;  // sum(V1 .* V2) inner product
+
+      bool any() const { return pg || hs || obj || hvp || retract || metric; }
+    };
+
+    LeanOptions readLeanOptions()
+    {
+      LeanOptions o;
+      const char *s = std::getenv("VARPRO_TNT_LEAN");
+      if (!s || !*s)
+        return o;
+      std::string v(s);
+      if (v == "0")
+        return o;
+      if (v == "1" || v == "all")
+      {
+        o.pg = o.hs = o.obj = o.hvp = o.retract = o.metric = true;
+        return o;
+      }
+      // comma separated list, e.g. "pg,hs"
+      v += ",";
+      size_t start = 0;
+      while (start < v.size())
+      {
+        size_t comma = v.find(',', start);
+        std::string word = v.substr(start, comma - start);
+        start = comma + 1;
+        if (word.empty())
+          continue;
+        if (word == "pg") o.pg = true;
+        else if (word == "hs") o.hs = true;
+        else if (word == "obj") o.obj = true;
+        else if (word == "hvp") o.hvp = true;
+        else if (word == "retract") o.retract = true;
+        else if (word == "metric") o.metric = true;
+        else
+          throw std::invalid_argument("VARPRO_TNT_LEAN: unknown option '" + word +
+                                      "' (use 1, or a list of pg,hs,obj,hvp,retract,metric)");
+      }
+      return o;
+    }
+
+    // build time of the chol32/chol64 factor in the last solve
+    double g_precond_build_s = 0.0;
+
+    // things the lean callbacks remember between calls
+    struct LeanCache
+    {
+      // last point where f was evaluated, and Q*Y there
+      Matrix Y, QY;
+      bool have_QY = false;
+      // TNT's gradient (the variable QM writes into) and P(grad)
+      const Matrix *grad = nullptr;
+      Matrix Pg;
+      bool have_Pg = false;
+    };
+
+    bool sameMatrix(const Matrix &A, const Matrix &B)
+    {
+      if (A.data() == B.data())
+        return true;
+      return A.rows() == B.rows() && A.cols() == B.cols() && A == B;
+    }
+
+    // Regularized Cholesky preconditioner that calls CHOLMOD directly, so we can
+    // try a single precision (float) factor: VARPRO_TNT_PRECON=chol32.
+    // chol64 is the same code in double, so the comparison is fair.
+    //
+    // Matrix: data matrix without the last (pinned) translation, plus mu*I,
+    // mu = lambda_max / (max_cond - 1), max_cond = 1e6 like the normal
+    // RegularizedCholesky (or VARPRO_REG_CHOLESKY_MAX_COND).
+    // CHOLMOD picks the ordering by itself (AMD, and METIS when AMD fills badly).
+    class DirectCholPrecon
+    {
+    public:
+      DirectCholPrecon(const SparseMatrix &D, bool single) : single_(single)
+      {
+#if CHOLMOD_MAIN_VERSION < 5
+        if (single_)
+          throw std::runtime_error("chol32 needs CHOLMOD 5 or newer (single precision)");
+#endif
+        cholmod_start(&cm_);
+        n_ = static_cast<int>(D.rows()) - 1; // drop the pinned translation
+
+        double max_cond = 1e6;
+        if (const char *s = std::getenv("VARPRO_REG_CHOLESKY_MAX_COND"))
+          max_cond = std::atof(s);
+
+        // lambda_max(D) with LOBPCG, exactly like Problem::updatePreconditioner,
+        // so chol64 is the same preconditioner as the normal RegularizedCholesky.
+        // (We tried the Gershgorin bound first: it is 1.2-1.4x bigger, so mu is
+        // bigger, and parking-garage needed ~60% more inner iterations.)
+        Optimization::LinearAlgebra::SymmetricLinearOperator<Matrix> neg_D =
+            [&D](const Matrix &X) -> Matrix { return -(D * X); };
+        size_t lobpcg_iters = 0, num_converged = 0;
+        Vector theta;
+        Matrix eigvecs;
+        const size_t block = std::min<size_t>(4, static_cast<size_t>(D.rows()));
+        std::tie(theta, eigvecs) = Optimization::LinearAlgebra::LOBPCG<Vector, Matrix>(
+            neg_D,
+            std::optional<Optimization::LinearAlgebra::SymmetricLinearOperator<Matrix>>(std::nullopt),
+            std::optional<Optimization::LinearAlgebra::SymmetricLinearOperator<Matrix>>(std::nullopt),
+            D.rows(), block, 1, 100,
+            lobpcg_iters, num_converged, 1e-2);
+        const double lambda_max = -theta(0);
+        mu_ = std::max(lambda_max / (max_cond - 1.0), 1e-4);
+        if (const char *s = std::getenv("VARPRO_TNT_CHOL_MU"))
+          mu_ = std::atof(s); // only for experiments
+
+        Eigen::SparseMatrix<double, Eigen::ColMajor, int> M = D.topLeftCorner(n_, n_);
+        for (int i = 0; i < n_; ++i)
+          M.coeffRef(i, i) += mu_;
+
+        upper_ = M.triangularView<Eigen::Upper>();
+        upper_.makeCompressed();
+        if (single_)
+          upper_f_.assign(upper_.valuePtr(), upper_.valuePtr() + upper_.nonZeros());
+
+        cholmod_sparse A;
+        std::memset(&A, 0, sizeof(A));
+        A.nrow = n_;
+        A.ncol = n_;
+        A.nzmax = upper_.nonZeros();
+        A.p = upper_.outerIndexPtr();
+        A.i = upper_.innerIndexPtr();
+        A.x = single_ ? static_cast<void *>(upper_f_.data()) : static_cast<void *>(upper_.valuePtr());
+        A.stype = 1; // upper triangle stored
+        A.itype = CHOLMOD_INT;
+        A.xtype = CHOLMOD_REAL;
+        A.dtype = single_ ? CHOLMOD_SINGLE : CHOLMOD_DOUBLE;
+        A.sorted = 1;
+        A.packed = 1;
+
+        L_ = cholmod_analyze(&A, &cm_);
+        if (L_ == nullptr || cm_.status != CHOLMOD_OK)
+          throw std::runtime_error("chol32/chol64: cholmod_analyze failed");
+        cholmod_factorize(&A, L_, &cm_);
+        if (cm_.status != CHOLMOD_OK)
+          throw std::runtime_error("chol32/chol64: factorization failed (try a smaller "
+                                   "VARPRO_REG_CHOLESKY_MAX_COND, i.e. a bigger mu)");
+      }
+
+      ~DirectCholPrecon()
+      {
+        cholmod_free_dense(&B_, &cm_);
+        cholmod_free_dense(&X_, &cm_);
+        cholmod_free_dense(&Ywork_, &cm_);
+        cholmod_free_dense(&Ework_, &cm_);
+        cholmod_free_factor(&L_, &cm_);
+        cholmod_finish(&cm_);
+      }
+
+      DirectCholPrecon(const DirectCholPrecon &) = delete;
+      DirectCholPrecon &operator=(const DirectCholPrecon &) = delete;
+
+      // V has the rotation rows (fewer rows than the factor). We pad it with
+      // zeros, solve, and give back the same rows, like Problem::precondition.
+      Matrix solve(const Matrix &V) const
+      {
+        if (V.rows() > n_)
+          throw std::invalid_argument("chol32/chol64 only work for the Implicit formulation");
+        const int p = static_cast<int>(V.cols());
+        const int xd = CHOLMOD_REAL + (single_ ? CHOLMOD_SINGLE : CHOLMOD_DOUBLE);
+        if (B_ == nullptr || static_cast<int>(B_->ncol) != p)
+        {
+          cholmod_free_dense(&B_, &cm_);
+          B_ = cholmod_zeros(n_, p, xd, &cm_);
+        }
+
+        const int ld = static_cast<int>(B_->d);
+        for (int j = 0; j < p; ++j)
+        {
+          for (int i = 0; i < V.rows(); ++i)
+          {
+            if (single_)
+              static_cast<float *>(B_->x)[i + j * ld] = static_cast<float>(V(i, j));
+            else
+              static_cast<double *>(B_->x)[i + j * ld] = V(i, j);
+          }
+          // rows V.rows()..n_-1 stay zero from cholmod_zeros
+        }
+
+        cholmod_solve2(CHOLMOD_A, L_, B_, nullptr, &X_, nullptr, &Ywork_, &Ework_, &cm_);
+        if (X_ == nullptr || cm_.status != CHOLMOD_OK)
+          throw std::runtime_error("chol32/chol64: cholmod_solve2 failed");
+
+        Matrix out(V.rows(), p);
+        const int ldx = static_cast<int>(X_->d);
+        for (int j = 0; j < p; ++j)
+          for (int i = 0; i < V.rows(); ++i)
+            out(i, j) = single_ ? static_cast<double>(static_cast<const float *>(X_->x)[i + j * ldx])
+                                : static_cast<const double *>(X_->x)[i + j * ldx];
+        return out;
+      }
+
+      double mu() const { return mu_; }
+      double factorNonzeros() const { return cm_.lnz; }
+      int orderingUsed() const { return L_ ? L_->ordering : -1; }
+
+    private:
+      bool single_;
+      int n_ = 0;
+      double mu_ = 0.0;
+      Eigen::SparseMatrix<double, Eigen::ColMajor, int> upper_;
+      std::vector<float> upper_f_;
+      mutable cholmod_common cm_;
+      cholmod_factor *L_ = nullptr;
+      // solve buffers, reused between calls
+      mutable cholmod_dense *B_ = nullptr;
+      mutable cholmod_dense *X_ = nullptr;
+      mutable cholmod_dense *Ywork_ = nullptr;
+      mutable cholmod_dense *Ework_ = nullptr;
+    };
     // ----------------------------------------------------------------------
 
 
@@ -109,34 +338,72 @@ namespace VarPro
                          x0.cols(), x0.rows(), x0.cols());
       }
 
+      // lean-tnt switches (all off unless VARPRO_TNT_LEAN is set)
+      LeanOptions lean = readLeanOptions();
+      if ((lean.obj || lean.hvp || lean.retract) && !problem.canUseLeanKernels())
+      {
+        // these three only know plain Stiefel without range rows
+        std::cout << "[lean] problem has scaled Stiefel or range rows, "
+                     "using the normal obj/hvp/retract" << std::endl;
+        lean.obj = lean.hvp = lean.retract = false;
+      }
+      if (lean.any())
+        std::cout << "[lean] pg=" << lean.pg << " hs=" << lean.hs << " obj=" << lean.obj
+                  << " hvp=" << lean.hvp << " retract=" << lean.retract
+                  << " metric=" << lean.metric << std::endl;
+      LeanCache cache;
+      g_precond_build_s = 0.0;
+
       // objective function
       Optimization::Objective<Matrix, Scalar, Matrix> f =
-          [&problem](const Matrix &Y, const Matrix &NablaF_Y)
+          [&problem, &lean, &cache](const Matrix &Y, const Matrix &NablaF_Y)
       {
         VARPRO_PROF(objective);
+        if (lean.obj)
+        {
+          // save Q*Y: if TNT accepts this point, QM needs exactly this product
+          Scalar fy = problem.leanObjective(Y, cache.QY);
+          cache.Y = Y;
+          cache.have_QY = true;
+          return fy;
+        }
         return problem.evaluateObjective(Y);
       };
 
       // quadratic model
       Optimization::Riemannian::QuadraticModel<Matrix, Matrix, Matrix> QM =
-          [&problem](const Matrix &Y, Matrix &grad,
+          [&problem, &lean, &cache](const Matrix &Y, Matrix &grad,
                      Optimization::Riemannian::LinearOperator<Matrix, Matrix,
                                                               Matrix> &HessOp,
                      Matrix &NablaF_Y)
       {
         // Compute and cache Euclidean gradient at the current iterate
         VARPRO_PROF(gradient);
-        NablaF_Y = problem.Euclidean_gradient(Y);
+        if (lean.obj && cache.have_QY && sameMatrix(cache.Y, Y))
+        {
+          NablaF_Y = std::move(cache.QY); // f(Y) already computed Q*Y
+          cache.have_QY = false;
+        }
+        else
+        {
+          NablaF_Y = problem.Euclidean_gradient(Y);
+        }
 
         // Compute Riemannian gradient from Euclidean gradient
         grad = problem.Riemannian_gradient(Y, NablaF_Y);
 
+        // new point, so any saved P(grad) is out of date
+        cache.grad = &grad;
+        cache.have_Pg = false;
+
         // Define linear operator for computing Riemannian Hessian-vector
         // products (cf. eq. (44) in the SE-Sync tech report)
-        HessOp = [&problem](const Matrix &Y, const Matrix &Ydot,
-                            const Matrix &NablaF_Y)
+        HessOp = [&problem, &lean](const Matrix &Y, const Matrix &Ydot,
+                                   const Matrix &NablaF_Y)
         {
           VARPRO_PROF(hvp);
+          if (lean.hvp)
+            return problem.leanHessianVectorProduct(Y, NablaF_Y, Ydot);
           return problem.Riemannian_Hessian_vector_product(Y, NablaF_Y, Ydot);
         };
       };
@@ -155,9 +422,11 @@ namespace VarPro
 
       // get retraction from problem
       Optimization::Riemannian::Retraction<Matrix, Matrix, Matrix> retract =
-          [&problem](const Matrix &Y, const Matrix &V, const Matrix &NablaF_Y)
+          [&problem, &lean](const Matrix &Y, const Matrix &V, const Matrix &NablaF_Y)
       {
         VARPRO_PROF(retract);
+        if (lean.retract)
+          return problem.leanRetract(Y, V);
         return problem.retract(Y, V);
       };
 
@@ -167,11 +436,24 @@ namespace VarPro
       // get preconditioner from problem
       std::optional<
           Optimization::Riemannian::LinearOperator<Matrix, Matrix, Matrix>>
-          precon = [&problem](const Matrix &Y, const Matrix &Ydot,
-                              const Matrix &NablaF_Y)
+          precon = [&problem, &lean, &cache](const Matrix &Y, const Matrix &Ydot,
+                                             const Matrix &NablaF_Y)
       {
+        // TNT asks for P(grad) for its stopping test and STPCG asks again for
+        // P(r0) with r0 = grad, so give back the saved one (not timed/counted,
+        // it is not a solve)
+        bool is_grad = lean.pg && cache.grad && sameMatrix(Ydot, *cache.grad);
+        if (is_grad && cache.have_Pg)
+          return cache.Pg;
+
         VARPRO_PROF(precond);
-        return problem.tangent_space_projection(Y, problem.precondition(Ydot));
+        Matrix out = problem.tangent_space_projection(Y, problem.precondition(Ydot));
+        if (is_grad)
+        {
+          cache.Pg = out;
+          cache.have_Pg = true;
+        }
+        return out;
       };
 
       // default TNT parameters for VARPRO
@@ -216,6 +498,7 @@ namespace VarPro
       params.relative_decrease_tolerance = 1e-6;
       params.stepsize_tolerance = 1e-6;
       params.log_iterates = false;
+      params.reuse_cg_hessian_products = lean.hs; // lean-tnt
 
       // ---- v8-ablation: environment overrides (unset = unchanged defaults) ----
       g_prof = SolverProfile{};
@@ -237,7 +520,35 @@ namespace VarPro
         std::string pc = "problem";
         if (const char *s = std::getenv("VARPRO_TNT_PRECON"))
           pc = s;
-        if (pc == "none")
+        if (pc == "chol32" || pc == "chol64")
+        {
+          auto t0 = std::chrono::steady_clock::now();
+          auto chol = std::make_shared<DirectCholPrecon>(problem.getDataMatrix(), pc == "chol32");
+          double build_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+          g_precond_build_s = build_s;
+          std::cout << "[" << pc << "] mu=" << chol->mu() << " nnz(L)=" << chol->factorNonzeros()
+                    << " ordering=" << (chol->orderingUsed() == CHOLMOD_METIS ? "metis" : "amd/other")
+                    << " build=" << build_s << " s" << std::endl;
+          precon = [&problem, &lean, &cache, chol](const Matrix &Y, const Matrix &Ydot,
+                                                   const Matrix &NablaF_Y)
+          {
+            // same P(grad) reuse as the default preconditioner above
+            bool is_grad = lean.pg && cache.grad && sameMatrix(Ydot, *cache.grad);
+            if (is_grad && cache.have_Pg)
+              return cache.Pg;
+
+            VARPRO_PROF(precond);
+            Matrix out = problem.tangent_space_projection(Y, chol->solve(Ydot));
+            if (is_grad)
+            {
+              cache.Pg = out;
+              cache.have_Pg = true;
+            }
+            return out;
+          };
+          any = true;
+        }
+        else if (pc == "none")
         {
           precon = std::nullopt;
           any = true;
@@ -258,7 +569,7 @@ namespace VarPro
         }
         else if (pc != "problem" && pc != "default" && !pc.empty())
         {
-          throw std::invalid_argument("VARPRO_TNT_PRECON must be none, jacobi or default");
+          throw std::invalid_argument("VARPRO_TNT_PRECON must be none, jacobi, chol32, chol64 or default");
         }
         if (any)
           std::cout << std::defaultfloat << std::setprecision(6) << "[TNT settings] Delta0=" << params.Delta0
@@ -272,9 +583,13 @@ namespace VarPro
       // metric over the tangent space is the standard matrix trace inner product
       Optimization::Riemannian::RiemannianMetric<Matrix, Matrix, Scalar, Matrix>
           metric =
-              [](const Matrix &Y, const Matrix &V1, const Matrix &V2,
-                 const Matrix &NablaF_Y)
-      { return (V1.transpose() * V2).trace(); };
+              [&lean](const Matrix &Y, const Matrix &V1, const Matrix &V2,
+                      const Matrix &NablaF_Y) -> Scalar
+      {
+        if (lean.metric)
+          return V1.cwiseProduct(V2).sum(); // same number, no p x p product
+        return (V1.transpose() * V2).trace();
+      };
 
       TntResult result;
       Matrix X = problem.projectToManifold(x0);
@@ -291,6 +606,8 @@ namespace VarPro
   } // namespace
 
   const SolverProfile &lastSolverProfile() { return g_prof; }
+
+  double lastPreconditionerBuildSeconds() { return g_precond_build_s; }
 
   ProblemResult solveProblem(Problem &problem, const Matrix &x0, bool verbose)
   {

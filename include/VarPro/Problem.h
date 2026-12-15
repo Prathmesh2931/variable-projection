@@ -559,6 +559,16 @@ namespace VarPro
     Matrix projectToManifold(const Matrix &A) const;
     Matrix retract(const Matrix &Y, const Matrix &V) const;
 
+    // lean-tnt: faster versions of the TNT kernels (see VARPRO_TNT_LEAN in
+    // Solver.cpp). They only handle plain Stiefel with no range measurements;
+    // otherwise they just call the normal functions above.
+    bool canUseLeanKernels() const;
+    // returns f(Y) and also gives back Q*Y (= Euclidean gradient) in QY
+    Scalar leanObjective(const Matrix &Y, Matrix &QY) const;
+    Matrix leanHessianVectorProduct(const Matrix &Y, const Matrix &NablaF_Y,
+                                    const Matrix &Ydot) const;
+    Matrix leanRetract(const Matrix &Y, const Matrix &V) const;
+
     /************** Utilities **********************/
 
     Matrix getTranslationExplicitSolution(const Matrix &Y) const;

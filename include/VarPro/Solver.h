@@ -33,6 +33,10 @@ namespace VarPro
   };
   const SolverProfile &lastSolverProfile();
 
+  // lean-tnt: seconds spent building the chol32/chol64 preconditioner inside the
+  // last solveProblem() call (0 for the other preconditioners)
+  double lastPreconditionerBuildSeconds();
+
   ProblemResult solveProblem(Problem &problem, const Matrix &x0, bool verbose = false);
   ProblemResult solveProblem(
       Problem &problem, const Matrix &x0,

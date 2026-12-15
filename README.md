@@ -59,7 +59,7 @@ git config --global url."https://github.com/".insteadOf git@github.com:
 git clone https://github.com/Prathmesh2931/variable-projection.git
 cd variable-projection
 git switch accelerated-varpro-final
-git submodule update --init --recursive
+git submodule update --init --recursive && git apply --directory=libs/Optimization patches/optimization_lean_tnt.patch
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include cstdint"
 cmake --build build -j"$(nproc)" --target benchmark_three_way benchmark_schur benchmark_precompute
@@ -247,7 +247,7 @@ Unset `ACCEL_VARPRO_PROFILE`, `ACCEL_VARPRO_TRACE`, `ACCEL_VARPRO_PTCG_LOG` and 
 |---|---|
 | `uint64_t` / `uint32_t` not declared in `Symbol.h` | configure with `-DCMAKE_CXX_FLAGS="-include cstdint"` |
 | `git submodule update` asks for SSH keys | `git config --global url."https://github.com/".insteadOf git@github.com:` |
-| CMake: `libs/Optimization does not contain a CMakeLists.txt` | the submodules weren't checked out. Run `git submodule update --init --recursive` |
+| CMake: `libs/Optimization does not contain a CMakeLists.txt` | the submodules weren't checked out. Run `git submodule update --init --recursive && git apply --directory=libs/Optimization patches/optimization_lean_tnt.patch` |
 | Docker image: `Illegal instruction` | the image was built on a different CPU. Rebuild it on the host that runs it |
 | `AcceleratedVarPro glue not wired; dropping it` | the build isn't from `accelerated-varpro-final` |
 | Pass B gaps look different from the table | check that `--f-star` came from the Pass A run on the **same input file and convention** (§3) |

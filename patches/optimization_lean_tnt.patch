@@ -1,0 +1,110 @@
+diff --git a/include/Optimization/LinearAlgebra/IterativeSolvers.h b/include/Optimization/LinearAlgebra/IterativeSolvers.h
+index d573973..28f1d5d 100644
+--- a/include/Optimization/LinearAlgebra/IterativeSolvers.h
++++ b/include/Optimization/LinearAlgebra/IterativeSolvers.h
+@@ -176,7 +176,10 @@ Vector STPCG(
+         std::nullopt,
+     const std::optional<STPCGUserFunction<Vector, Multiplier, Scalar, Args...>>
+         &user_function = std::nullopt,
+-    Scalar epsilon = 1e-8) {
++    Scalar epsilon = 1e-8, Vector *Hs_out = nullptr) {
++  // lean-tnt: if Hs_out is given, it gets H*s for the returned step s. We build
++  // it from the H*p_k products the loop computes anyway, so it costs no extra
++  // operator calls (the caller can skip its own H*s for the model decrease).
+ 
+   /// Argument checking
+ 
+@@ -210,6 +213,11 @@ Vector STPCG(
+   // initialized to zero
+   Vector s_k = 0 * g; // s_k and g must have the same dimensions
+ 
++  // running H*s_k (only kept if the caller asked for it)
++  Vector Hs_k;
++  if (Hs_out)
++    Hs_k = 0 * g;
++
+   // The residual at iteration k: r_k := H*s_k + g.  Note
+   Vector r_k = g;
+ 
+@@ -334,6 +342,8 @@ Vector STPCG(
+       update_step_M_norm = Delta;
+ 
+       s_k += sigma_k * p_k;
++      if (Hs_out)
++        *Hs_out = Hs_k; // H*p_k is ~0 here, so H*s did not change
+       return s_k;
+     }
+ 
+@@ -358,6 +368,8 @@ Vector STPCG(
+ 
+       update_step_M_norm = Delta;
+       s_k += sigma_k * p_k;
++      if (Hs_out)
++        *Hs_out = Hs_k + sigma_k * Hp_k;
+       return s_k;
+     }
+ 
+@@ -372,6 +384,8 @@ Vector STPCG(
+ 
+     // Update solution s_k -> s_kplus1
+     s_k = s_k + alpha_k * p_k;
++    if (Hs_out)
++      Hs_k += alpha_k * Hp_k;
+ 
+     // Update estimate for residual after applying s_k:  r_k -> r_kplus1
+     r_k += alpha_k * Hp_k;
+@@ -422,6 +436,8 @@ Vector STPCG(
+   } // for
+ 
+   update_step_M_norm = sqrt(sk_M_2);
++  if (Hs_out)
++    *Hs_out = Hs_k;
+   return s_k;
+ }
+ 
+diff --git a/include/Optimization/Riemannian/TNT.h b/include/Optimization/Riemannian/TNT.h
+index 77a0133..32f1479 100644
+--- a/include/Optimization/Riemannian/TNT.h
++++ b/include/Optimization/Riemannian/TNT.h
+@@ -128,6 +128,11 @@ namespace Optimization
+        * Optimization", by R.S. Dembo and T. Steihaug.) */
+       Scalar theta = .5;
+ 
++      /** lean-tnt: if true, STPCG also returns H*h (it is a sum of the H*p
++       * products CG already computed) and TNT uses it for the predicted model
++       * decrease, instead of one more Hess(x, h) call per iteration. */
++      bool reuse_cg_hessian_products = false;
++
+       /// Additional termination criteria
+ 
+       /** Stopping tolerance for the norm of the preconditioned gradient
+@@ -631,10 +636,13 @@ namespace Optimization
+ 
+         // Norm of the update in the norm determined by the preconditioner
+         size_t inner_iterations;
++        Tangent Hh; // H*h from STPCG (only filled when reuse_cg_hessian_products)
+         Tangent h = Optimization::LinearAlgebra::STPCG<Tangent, MultiplierType,
+                                                        Scalar, Args...>(
+             grad, H, inner_product, args..., h_M_norm, inner_iterations, Delta,
+-            params.max_TPCG_iterations, params.kappa_fgr, params.theta, Pop);
++            params.max_TPCG_iterations, params.kappa_fgr, params.theta, Pop,
++            std::nullopt, std::nullopt, Scalar(1e-8),
++            params.reuse_cg_hessian_products ? &Hh : nullptr);
+         h_norm = sqrt(metric(x, h, h, args...));
+ 
+         internal::print_step(params, Delta, inner_iterations, h_norm, h_M_norm, inner_iter_field_width);
+@@ -648,8 +656,12 @@ namespace Optimization
+         fx_proposed = f(x_proposed, args...);
+ 
+         // Predicted model decrease
+-        Scalar dm = -metric(x, grad, h, args...) -
+-                    .5 * metric(x, h, Hess(x, h, args...), args...);
++        Scalar dm;
++        if (params.reuse_cg_hessian_products)
++          dm = -metric(x, grad, h, args...) - .5 * metric(x, h, Hh, args...);
++        else
++          dm = -metric(x, grad, h, args...) -
++               .5 * metric(x, h, Hess(x, h, args...), args...);
+ 
+         // Actual function decrease
+         Scalar df = fx - fx_proposed;

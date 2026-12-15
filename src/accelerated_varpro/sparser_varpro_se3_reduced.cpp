@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>  // accel-setup-v9
+#include <iostream>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -9,6 +11,38 @@
 #include <Eigen/SparseCholesky>
 
 namespace cora_symforce {
+
+namespace {
+// accel-setup-v9: small helpers for the setup timers and switches
+bool setupEnvFlag(const char* name, bool default_value) {
+    const char* s = std::getenv(name);
+    if (s == nullptr || *s == '\0') return default_value;
+    return std::atoi(s) != 0;
+}
+
+// Prints how long each setup step took (only with ACCEL_VARPRO_PROFILE=1).
+// lap() prints the time since the previous lap.
+struct SetupLapTimer {
+    const char* tag;
+    bool on;
+    std::chrono::steady_clock::time_point last;
+
+    explicit SetupLapTimer(const char* t)
+        : tag(t),
+          on(setupEnvFlag("ACCEL_VARPRO_PROFILE", false)),
+          last(std::chrono::steady_clock::now()) {}
+
+    void lap(const char* what) {
+        const auto now = std::chrono::steady_clock::now();
+        if (on) {
+            std::cout << "[setup:" << tag << "] " << what << " "
+                      << std::chrono::duration<double, std::milli>(now - last).count()
+                      << " ms" << std::endl;
+        }
+        last = now;
+    }
+};
+}  // namespace
 namespace {
 thread_local SparserSE3ProfileStats* g_active_profile_stats = nullptr;
 }  // namespace
@@ -136,11 +170,13 @@ SparserSE3ReducedProblem buildSparserSE3ReducedProblem(
     }
 
     SparserSE3ReducedProblem problem;
+    SetupLapTimer timer("reduced");
 
     problem.Ac = assembly.Ac;
     problem.Ac.makeCompressed();
 
     problem.translation = translation;
+    timer.lap("copy Ac + translation factor");
 
     problem.num_rotation_variables = expected_rotation_columns;
     problem.num_residual_rows = expected_rows;
@@ -148,10 +184,12 @@ SparserSE3ReducedProblem buildSparserSE3ReducedProblem(
     // Qc = Ac^T Ac.
     problem.Qc = problem.Ac.transpose() * problem.Ac;
     problem.Qc.makeCompressed();
+    timer.lap("Qc = Ac^T Ac (9N x 9N)");
 
     // B = Ac^T C.
     problem.B = problem.Ac.transpose() * problem.translation.C;
     problem.B.makeCompressed();
+    timer.lap("B = Ac^T C");
 
     // Extract single-axis row-grouped matrices Qc_bar (3N x 3N)
     // and B_bar (3N x nfree) and verify exact Kronecker symmetry.
@@ -210,6 +248,7 @@ SparserSE3ReducedProblem buildSparserSE3ReducedProblem(
     }
     problem.B_bar.setFromTriplets(b_bar_triplets.begin(), b_bar_triplets.end());
     problem.B_bar.makeCompressed();
+    timer.lap("Qc_bar, B_bar + Kronecker check");
 
     const double qc_rel_err = max_qc_diff / std::max(1.0, max_qc_val);
     const double b_rel_err = max_b_diff / std::max(1.0, max_b_val);
@@ -221,6 +260,7 @@ SparserSE3ReducedProblem buildSparserSE3ReducedProblem(
     }
 
     validateReducedProblem(problem);
+    timer.lap("validate");
 
     return problem;
 }
