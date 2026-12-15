@@ -653,6 +653,7 @@ namespace VarPro
       SparseMatrix regularized_data_matrix = data_matrix_ + epsilonPosDefUpdate;
       if (pin_last_translation_)
       {
+        block_sizes(block_sizes.size() - 1) -= 1; // v8-ablation: pinned translation row removed
         preconditioner_matrices_.block_chol_factor_ptrs_ =
             getBlockCholeskyFactorization(
                 regularized_data_matrix.block(0, 0,

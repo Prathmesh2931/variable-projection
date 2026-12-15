@@ -38,6 +38,42 @@
 #include <VarProGPU/MatrixFreeSchurOperator.h>
 #include <VarProGPU/RTRSolver.h>
 
+// ---- v8-ablation ---------------------------------------------------------
+static std::string g_precond = "regchol"; // regchol | block | jacobi | none
+static bool g_profile = false;
+
+static void applyPrecond(VarPro::Problem &prob)
+{
+  // jacobi/none are applied inside Solver.cpp (VARPRO_TNT_PRECON); the Problem
+  // then only builds the cheap Jacobi diagonal, so setup is not charged for a factor.
+  const bool in_solver = g_precond == "jacobi" || g_precond == "none";
+  setenv("VARPRO_TNT_PRECON", in_solver ? g_precond.c_str() : "default", 1);
+  if (g_precond == "block")
+    prob.setPreconditioner(VarPro::Preconditioner::BlockCholesky);
+  else if (in_solver)
+    prob.setPreconditioner(VarPro::Preconditioner::Jacobi);
+  else if (g_precond == "regchol")
+    prob.setPreconditioner(VarPro::Preconditioner::RegularizedCholesky);
+  else
+  {
+    std::cerr << "--precond must be regchol, block, jacobi or none\n";
+    std::exit(2);
+  }
+}
+
+static std::string formName(VarPro::Formulation f)
+{
+  switch (f)
+  {
+  case VarPro::Formulation::Explicit: return "Explicit";
+  case VarPro::Formulation::ExplicitVarPro: return "ExplVarPro";
+  case VarPro::Formulation::Implicit: return "Implicit";
+  case VarPro::Formulation::Dense: return "Dense";
+  default: return "?";
+  }
+}
+// ---------------------------------------------------------------------------
+
 // v7bench: official SPARSER initializations (inits/rank<p>_init<k>.txt)
 #include "../examples/cpp/experiment_utils.hpp"
 
@@ -360,8 +396,9 @@ static Matrix padForFormulation(const VarPro::Problem &prob, const Matrix &x0)
 static Run runTNT(const std::string &pyfg, int p, const Matrix &x0, VarPro::Formulation form)
 {
   Run r;
-  r.name = form == VarPro::Formulation::Implicit ? "TNT(Implicit)" : "TNT(ExplVarPro)";
+  r.name = "TNT(" + formName(form) + (g_precond == "regchol" ? std::string() : "," + g_precond) + ")";
   VarPro::Problem prob = VarPro::parsePyfgTextToProblem(pyfg);
+  applyPrecond(prob);
   auto t0 = Clock::now();
   prob.updateProblemData();
   prob.setFormulation(form);
@@ -374,6 +411,20 @@ static Run runTNT(const std::string &pyfg, int p, const Matrix &x0, VarPro::Form
   r.inner = std::accumulate(res.inner_iterations.begin(), res.inner_iterations.end(), 0L);
   r.internal_cost = res.f;
   r.stop = tntStatus(res.status);
+  if (g_profile)
+  {
+    const auto &pf = VarPro::lastSolverProfile();
+    std::ostringstream pl;
+    pl.precision(6);
+    pl << "PROFILE solver=" << r.name << " setup_s=" << r.setup_s << " solve_s=" << r.solve_s
+       << " outer=" << r.outer << " inner=" << r.inner << " objective_s=" << pf.objective_s
+       << " objective_n=" << pf.objective_n << " gradient_s=" << pf.gradient_s
+       << " gradient_n=" << pf.gradient_n << " hvp_s=" << pf.hvp_s << " hvp_n=" << pf.hvp_n
+       << " precond_s=" << pf.precond_s << " precond_n=" << pf.precond_n
+       << " retract_s=" << pf.retract_s << " retract_n=" << pf.retract_n
+       << " separable_s=" << pf.separable_s << " separable_n=" << pf.separable_n;
+    r.accel_line = pl.str();
+  }
   for (size_t k = 0; k < std::min(res.time.size(), res.objective_values.size()); ++k)
   {
     r.t.push_back(r.setup_s + res.time[k]);
@@ -388,6 +439,7 @@ static Run runCpuRTR(const std::string &pyfg, int p, const Matrix &x0, int max_o
   Run r;
   r.name = "CpuRTR";
   VarPro::Problem prob = VarPro::parsePyfgTextToProblem(pyfg);
+  applyPrecond(prob);
   auto t0 = Clock::now();
   prob.updateProblemData();
   prob.setFormulation(VarPro::Formulation::Implicit);
@@ -479,6 +531,7 @@ int main(int argc, char **argv)
   std::string targets_arg = "1e-2,1e-4,1e-6";
   int rank = 5, seeds = 1, cpurtr_max_outer = 500;
   double f_star_given = std::numeric_limits<double>::infinity();
+  std::string save_x0_dir; // v8-ablation
   std::string init_dir, init_file; // v7bench
   for (int i = 1; i < argc; ++i)
   {
@@ -494,6 +547,14 @@ int main(int argc, char **argv)
     else if (is("--targets")) targets_arg = argv[++i];
     else if (is("--f-star")) f_star_given = std::atof(argv[++i]);
     else if (is("--cpurtr-max-outer")) cpurtr_max_outer = std::atoi(argv[++i]);
+    else if (is("--precond")) g_precond = argv[++i];
+    else if (is("--save-x0")) save_x0_dir = argv[++i];
+    else if (std::strcmp(argv[i], "--profile") == 0)
+    {
+      g_profile = true;
+      setenv("VARPRO_PROFILE", "1", 1);
+      setenv("ACCEL_VARPRO_PROFILE", "1", 1);
+    }
     else if (std::strcmp(argv[i], "--accel-no-cert") == 0) setenv("ACCEL_VARPRO_CERTIFY", "0", 1);
     else { std::cerr << "unknown/incomplete argument: " << argv[i] << "\n"; return 2; }
   }
@@ -567,6 +628,16 @@ int main(int argc, char **argv)
                       : (init == "odom") ? odomX0(ref, rank) : randomX0(ref, rank, seed);
     // VarPro's own objective at x0, same convention as results.json "costs"[0]
     const double x0_cost_varpro = ref.evaluateObjective(x0);
+    if (!save_x0_dir.empty())
+    {
+      fs::create_directories(save_x0_dir);
+      const std::string xp = (fs::path(save_x0_dir) / (fs::path(dataset_arg).stem().string() + "_" + init +
+                                                       "_seed" + std::to_string(seed) + ".txt")).string();
+      std::ofstream xo(xp);
+      xo << std::setprecision(17) << x0.rows() << ' ' << x0.cols() << '\n' << x0 << '\n';
+      std::cout << "[x0] saved " << xp << "  referee f(x0) = " << std::setprecision(12)
+                << refereeCost(ref, x0) << std::setprecision(6) << "\n";
+    }
     if (from_file)
       std::cout << "\n[init] " << initPathFor(seed) << "  VarPro f(x0) = "
                 << std::setprecision(12) << x0_cost_varpro << std::setprecision(6) << "\n";
@@ -585,7 +656,12 @@ int main(int argc, char **argv)
     };
     if (wants("tnt")) collect(runTNT(pyfg, rank, x0, VarPro::Formulation::Implicit));
     if (wants("tnt-varpro")) collect(runTNT(pyfg, rank, x0, VarPro::Formulation::ExplicitVarPro));
-    if (wants("cpurtr")) collect(runCpuRTR(pyfg, rank, x0, cpurtr_max_outer));
+    if (wants("tnt-explicit")) collect(runTNT(pyfg, rank, x0, VarPro::Formulation::Explicit));
+    if (wants("tnt-dense")) collect(runTNT(pyfg, rank, x0, VarPro::Formulation::Dense));
+    if (wants("cpurtr") && g_precond == "regchol")
+      collect(runCpuRTR(pyfg, rank, x0, cpurtr_max_outer));
+    else if (wants("cpurtr"))
+      std::cerr << "CpuRTR skipped: --precond " << g_precond << " is applied only in TNT\n";
     if (wants("accel") && VarPro::acceleratedVarProAvailable()) collect(runAccel(pyfg, rank, x0));
 
     double f_star = f_star_given; // e.g. best known optimum, for single-solver sweeps
