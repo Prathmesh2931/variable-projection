@@ -1,254 +1,203 @@
-# SPARSER + AcceleratedVarPro
+# SPARSER + AcceleratedVarPro (v9: lean TNT + faster Accel setup)
 
-This fork of [`UMich-RobotExploration/variable-projection`](https://github.com/UMich-RobotExploration/variable-projection) (SPARSER) adds **`Formulation::AcceleratedVarPro`**. It is a CPU solver for certifiable SE(3) pose-graph optimization (PGO), and it comes with a benchmark that compares it against SPARSER's own solvers. The original README is kept in `README.upstream.md`.
+This fork of [`UMich-RobotExploration/variable-projection`](https://github.com/UMich-RobotExploration/variable-projection) (SPARSER) adds two things:
 
-**Branch:** `accelerated-varpro-final`. The frozen v6 configuration is commit `bfa258e`.
+- **`Formulation::AcceleratedVarPro`** ("Accel"), a CPU RTR/pTCG solver for SE(3) pose-graph optimization.
+- **Lean TNT**, an opt-in switch that removes repeated work from SPARSER's own `TNT(Implicit)` solver.
 
-Contents:
+Both are measured with one benchmark against SPARSER's solvers. The original README is kept in `README.upstream.md`.
 
-1. [What was added](#1-what-was-added)
-2. [Build on Ubuntu](#2-build-on-ubuntu-2204--2404)
+**Branch:** `lean-tnt-v9`. (`accelerated-varpro-final`, commit `bfa258e`, is the older frozen v6 state. It has no lean TNT, no setup fix and no Nick-report scripts.)
+
+1. [What was changed](#1-what-was-changed)
+2. [Build on Ubuntu](#2-build-on-ubuntu)
 3. [Get the datasets](#3-get-the-datasets)
-4. [Reproduce the main table (Pass A + Pass B)](#4-reproduce-the-main-table-pass-a--pass-b)
+4. [Reproduce the report (one command)](#4-reproduce-the-report-one-command)
 5. [Read the outputs](#5-read-the-outputs)
-6. [Optional: paper inits and kernel microbenchmarks](#6-optional-paper-inits-and-kernel-microbenchmarks)
-7. [Docker](#7-docker)
-8. [Runtime configuration](#8-runtime-configuration-accel_varpro_)
-9. [Timing hygiene](#9-timing-hygiene)
-10. [Troubleshooting](#10-troubleshooting)
+6. [Docker](#6-docker)
+7. [Runtime switches](#7-runtime-switches)
+8. [Timing hygiene](#8-timing-hygiene)
+9. [Troubleshooting](#9-troubleshooting)
 
 ---
 
-## 1. What was added
+## 1. What was changed
 
-- **`Formulation::AcceleratedVarPro`**
-  - It solves the same translation-reduced (Schur) problem as SPARSER's `TNT(Implicit)`, Q_s V = Q_RR V − B L⁻ᵀ L⁻¹ Bᵀ V, at rank p = 5.
-  - It uses the same zero-padded (Q + μI) preconditioner.
-  - The difference is the implementation:
-    - contiguous row-major 3N × p storage;
-    - multi-RHS CHOLMOD supernodal solves with METIS ordering;
-    - μ = ‖M̄‖∞ / (0.9 (κ_max − 1)), which bounds cond ≤ κ_max with no eigenvalue estimate.
-  - The algorithm itself is SPARSER's, so any speedup is an implementation result.
-- **RTR + pTCG changes**
-  - No rotation gauge pin (`ACCEL_VARPRO_GAUGE=0`, which is what TNT does).
-  - pTCG cap raised from 100 to 300.
-  - Forcing term η_k = min(0.35, √‖g_k‖).
-  - Cancellation-free model decrease.
-  - A precision-floor stop at 100 ε_mach max(1, |f|).
-- **Dual certificate and saddle escape**
-  - The certificate runs a Y-deflated block LOBPCG on S(Y) = Q_s − Λ(Y) and reports `SO3_OPT` or `SDP_LB`.
-  - At rank-deficient saddles, an escape step Ẏ = v wᵀ with Y w = 0.
-- **`benchmarks/benchmark_three_way`**
-  - It runs `TNT(Implicit)`, `CpuRTR` and `AccelVarPro` from the **same x0** on each seed, with the same stopping rule (gradient 1e-6, relative decrease 1e-6).
-  - It scores every solver with one residual-form referee objective and records time-to-accuracy t_ε against a fixed f*.
-  - `.g2o` inputs are converted to `.pyfg`, and quaternions are normalized during conversion, because VarPro's `fromQuat()` does not normalize them.
+The details, with before/after code and measured savings, are in `docs/accelerated_varpro_changes.pdf`.
 
-## 2. Build on Ubuntu (22.04 / 24.04)
+**Shared by all solvers**
+- `src/PyfgTextParser.cpp`, `fromQuat`: the quaternion is normalized before it becomes a rotation matrix. PyFG stores about 7 digits, so the rotations were slightly non-orthogonal before. This changes the input data for **every** solver, including upstream TNT.
+
+**Accel (prototype RTR/pTCG)**
+- It solves the same translation-reduced Schur problem as `TNT(Implicit)` at rank 5, with the same kind of (Q + μI) preconditioner. The differences are:
+  - a row-grouped Kronecker-reduced operator;
+  - a pTCG cap of 300;
+  - no gauge pin;
+  - CHOLMOD supernodal solves;
+  - μ from a Gershgorin bound with κ_max = 1e8.
+- Preconditioner setup (v9): one `cholmod_analyze` with CHOLMOD's own ordering choice (AMD, with METIS only if fill is bad), and no explicit symmetrize (`ACCEL_VARPRO_SETUP_FAST=1`, the default).
+- Optional single-precision factor (`ACCEL_VARPRO_PRECOND_FLOAT=1`). This needs CHOLMOD 5; see §2.
+- `[setup:precond]`, `[setup:reduced]` and `[setup:bridge]` timers, printed with `--profile`.
+
+**TNT (upstream solver), all opt-in, so the defaults are unchanged**
+- `VARPRO_TNT_LEAN=1` turns on six pieces. Any subset can be given as a list, e.g. `VARPRO_TNT_LEAN=pg,hs`.
+
+  | piece | what it does |
+  |---|---|
+  | `pg` | reuse P(grad) instead of recomputing it |
+  | `hs` | reuse H·s from CG, so there is no extra HVP per outer step |
+  | `obj` | reuse Q_sY from f in the gradient |
+  | `hvp` | row-block HVP |
+  | `retract` | polar retraction instead of JacobiSVD |
+  | `metric` | elementwise metric instead of trace |
+
+  The iterates stay the same.
+- `--precond chol64|chol32`: the preconditioner calls CHOLMOD directly, in double or single precision. chol32 needs CHOLMOD 5.
+- `VARPRO_TNT_*` settings knobs and `VARPRO_PROFILE` kernel timers (from the v8 ablation).
+- BlockCholesky size fix for a pinned translation (`src/Problem.cpp`).
+- **Submodule change:** lean TNT also changes `libs/Optimization` (STPCG returns H·s; TNT uses it). That change ships as `patches/optimization_lean_tnt.patch` and must be applied after the submodule checkout (§2).
+
+## 2. Build on Ubuntu
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   build-essential cmake git pkg-config ca-certificates curl python3 \
-  libeigen3-dev libsuitesparse-dev libmetis-dev libopenblas-dev liblapack-dev
+  libeigen3-dev libsuitesparse-dev libmetis-dev libopenblas-dev liblapack-dev \
+  texlive-latex-base texlive-latex-extra     # texlive only for the report PDF
 ```
-You need CMake ≥ 3.18, Eigen ≥ 3.3.7 (3.4 tested), SuiteSparse (CHOLMOD, SPQR) and METIS. The build was tested with GCC 13 on Ubuntu 24.04.
 
 ```bash
-# The submodule URLs in .gitmodules are SSH. Without a GitHub SSH key, use HTTPS:
+# The submodule URLs are SSH. Without a GitHub SSH key, use HTTPS:
 git config --global url."https://github.com/".insteadOf git@github.com:
 
 git clone https://github.com/Prathmesh2931/variable-projection.git
 cd variable-projection
-git switch accelerated-varpro-final
-git submodule update --init --recursive && git apply --directory=libs/Optimization patches/optimization_lean_tnt.patch
+git switch lean-tnt-v9
+git submodule update --init --recursive
+git -C libs/Optimization apply ../../patches/optimization_lean_tnt.patch   # required, see §1
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-include cstdint"
-cmake --build build -j"$(nproc)" --target benchmark_three_way benchmark_schur benchmark_precompute
+cmake --build build -j"$(nproc)" --target benchmark_three_way
 ```
-- The `-include cstdint` flag works around a missing `<cstdint>` include in upstream `Symbol.h`, which breaks the build on GCC 13 and later.
-- The `Release` build already adds `-O3 -march=native`. Build on the machine you time on.
-- Binaries land in `build/bin/`.
+- `-include cstdint` works around a missing include in upstream `Symbol.h`, which breaks GCC 13 and later.
+- `Release` adds `-O3 -march=native`, so build on the machine you time on.
+- To check that the patch went in, run `grep -n Hs_out libs/Optimization/include/Optimization/LinearAlgebra/IterativeSolvers.h`. It should print matches. Without the patch, `Solver.cpp` does not compile.
 
-**Smoke test** (one small dataset from the repo, about a second):
+**Ubuntu 22.04 vs 24.04.** 22.04 ships SuiteSparse 5 (CHOLMOD 3), which has no single-precision factor.
+- On 22.04, everything except `--precond chol32` (T3) and `ACCEL_VARPRO_PRECOND_FLOAT=1` (A2) works. Those two runs fail or fall back to double.
+- 24.04 (CHOLMOD 5) runs all configurations. Check with `dpkg -l | grep libcholmod`; `libcholmod5` is needed for float.
+
+**Smoke test** (about a second):
 ```bash
 ./build/bin/benchmark_three_way --dataset examples/data/pgo/smallGrid3D/smallGrid3D.pyfg \
-  --rank 5 --seeds 1 --init random --solvers tnt,cpurtr,accel --accel-no-cert
+  --rank 5 --seeds 1 --init random --solvers tnt,accel --accel-no-cert
+VARPRO_TNT_LEAN=1 ./build/bin/benchmark_three_way --dataset examples/data/pgo/smallGrid3D/smallGrid3D.pyfg \
+  --rank 5 --seeds 1 --init random --solvers tnt --accel-no-cert
 ```
-The three solvers' referee costs should agree to within about 1e-6 relative.
+- The costs should agree to about 1e-6 relative.
+- The lean run should print `[lean] pg=1 hs=1 ...` and show the same outer/inner counts as plain TNT.
 
 ## 3. Get the datasets
 
-The main table uses six SE(3) graphs from the SE-Sync repository: sphere2500, torus3D, grid3D, parking-garage, cubicle and rim.
 ```bash
-bash scripts/accel/fetch_datasets.sh data/se_sync     # downloads the 6 .g2o files
-```
-- `benchmark_three_way --dataset` accepts a `.g2o`, a `.pyfg`, or a directory that contains one.
-- A `.g2o` file is converted once to `/tmp/three_way_<name>.pyfg`.
-
-> **The two cost conventions differ by a factor of 2.** Costs computed from the SE-Sync `.g2o` files are exactly **2×** the costs of the repo's own `.pyfg` files (`examples/data/pgo/*`, including the paper's `results.json`). For example, sphere2500 gives f* ≈ 1687.0 from the `.g2o` and 843.50 from the repo `.pyfg`. Never compare numbers across the two.
-
-## 4. Reproduce the main table (Pass A + Pass B)
-
-**One command** runs all 6 datasets, both inits and 5 seeds. It is the longest run here, dominated by parking-garage and rim.
-```bash
-DATA_DIR=data/se_sync bash scripts/accel/reproduce_v6.sh 2>&1 | tee reproduce_v6.log
-```
-- Output goes to `results/v6_<timestamp>/`.
-- To try a subset first: `DATASETS="sphere2500 torus3D" SEEDS=1 INITS=random bash scripts/accel/reproduce_v6.sh`.
-
-The script does the following for each dataset.
-
-**Pass A: reference and certificate.** This is one Accel run, polished to the gradient tolerance (the relative-decrease stop is off) with the certificate on. Its referee cost is the dataset's f*.
-```bash
-ACCEL_VARPRO_REL_DECREASE_TOL=0 ACCEL_VARPRO_CERTIFY=1 \
-  ./build/bin/benchmark_three_way --dataset data/se_sync/sphere2500.g2o \
-  --rank 5 --seeds 1 --init random --solvers accel --csv results/reference_certificate.csv
-```
-Take f* as the `referee_cost` column of that row.
-
-**Pass B: timing.** This runs all three solvers with the same x0 per seed and the matched stopping rule. The certificate is off, because TNT doesn't compute one. Gaps are measured against **Pass A's f\***.
-```bash
-ACCEL_VARPRO_REL_DECREASE_TOL=1e-6 \
-  ./build/bin/benchmark_three_way --dataset data/se_sync/sphere2500.g2o \
-  --rank 5 --seeds 5 --init random --solvers tnt,cpurtr,accel --accel-no-cert \
-  --f-star <f* from Pass A> --csv results/timing.csv
-# repeat with --init odom
+bash scripts/accel/fetch_datasets.sh data/se_sync   # sphere2500 torus3D grid3D parking-garage cubicle rim (.g2o)
 ```
 
-Both passes use the same environment: `OPENBLAS_NUM_THREADS=4` plus the frozen settings in [§8](#8-runtime-configuration-accel_varpro_). The script exports them and writes them to `config.env`.
+> **The costs from SE-Sync `.g2o` files are 2× the costs of the repo's `.pyfg` files** (e.g. sphere2500: 1687.0 vs 843.50). Don't compare across the two conventions. The f* values in the scripts are in the `.g2o` convention.
 
-`benchmark_three_way` flags:
+## 4. Reproduce the report (one command)
 
-| flag | meaning |
-|---|---|
-| `--dataset P` | `.g2o`, `.pyfg` or a directory |
-| `--rank p` | Stiefel rank (default 5) |
-| `--seeds K` | seeds 0..K−1. Each seed gives one x0, shared by all solvers |
-| `--init random\|odom` | random point on the manifold, or a spanning-tree odometry init lifted to rank p |
-| `--solvers a,b` | any of `tnt`, `cpurtr`, `accel`, `tnt-varpro` |
-| `--f-star F` | reference optimum for the gap and t_ε columns (Pass B). Without it, the best referee cost of that seed is used |
-| `--targets 1e-2,1e-4,1e-6` | relative gaps ε for the `t_gap_ε` columns |
-| `--accel-no-cert` | sets `ACCEL_VARPRO_CERTIFY=0` |
-| `--cpurtr-max-outer N` | CpuRTR outer-iteration cap (default 500) |
-| `--csv F` | append rows to F. The header is written only if F is new, so use a new file per experiment |
+```bash
+G2O_SEARCH="$PWD/data/se_sync" VP="$PWD" BLOCKS="main profile forms" \
+  bash scripts/accel/35_run_v9.sh 2>&1 | tee v9.log
+python3 scripts/accel/37_make_nick_report.py --v9 results/v9_<timestamp> --out nick_report
+```
+- `35_run_v9.sh` runs every dataset with 5 seeds, the same x0 per seed for all solvers, stopping at gradient 1e-6 plus relative decrease 1e-6, with no certificate. f* is fixed from Pass A of v6 (it is inside the script).
+- My rough guess for the run time is 30–60 minutes on a laptop, dominated by parking-garage and rim. A first try: `QUICK=1 bash scripts/accel/35_run_v9.sh` (1 seed, sphere/torus/grid3D).
+- `37_make_nick_report.py` writes `nick_report.tex` and `.pdf`. `--v8 <folder>` is only needed if Explicit/ExplicitVarPro come from an older ablation run.
+
+| block | configs | what for |
+|---|---|---|
+| `main` | T0 TNT default, T1 TNT lean, T2 lean+chol64, T3 lean+chol32, A0 Accel old setup, A1 Accel new setup, A2 Accel float | Table 1 |
+| `forms` | F_explicit, F_explvarpro (TNT with the other formulations) | Table 1 columns "Explicit" and "Expl+VP" |
+| `profile` | R_T0, R_T1, R_T3, R_A0, R_A1, R_A2 (1 seed, `--profile`) | Table 2 (time breakdown) |
+| `parts` | L_pg … L_metric (lean pieces one at a time, 1 seed) | optional ablation of lean TNT |
+
+`36_summarize_v9.py` runs at the end and writes `summary.md`.
 
 ## 5. Read the outputs
 
-`results/v6_<timestamp>/` contains:
+`results/v9_<timestamp>/` contains:
+- `config.env`, `machine.txt`, `variable-projection.commit`;
+- one CSV per config (`T0_tnt.csv`, `A1_accel_new_setup.csv`, …);
+- `logs/<config>.log` (the profile logs feed Table 2);
+- `summary.md`.
 
-| file | content |
-|---|---|
-| `config.env` | the environment and CPU model used |
-| `commit.txt` | the git commit that was benchmarked |
-| `reference_certificate.csv`, `certificate_table.txt` | Pass A: f*, the certificate label (`SO3_OPT` = globally optimal; `SDP_LB` = valid lower bound), λ_min, certificate time |
-| `timing.csv` | Pass B: one row per dataset × init × seed × solver |
-| `timing_summary.txt` | Pass B medians over seeds (`python3 scripts/accel/summarize_three_way.py timing.csv`) |
+Key CSV columns:
+- `setup_s`, `solve_s`, `total_s`;
+- `outer`, `inner`;
+- `referee_cost`: the residual-form objective. This is what decides the comparison;
+- `t_gap_1e-06`: time to relative gap 1e-6, setup included. `-` means it was not reached.
 
-Key `timing.csv` columns:
-- `setup_s`, `solve_s`, `total_s`: wall time in seconds.
-- `outer`, `inner`: trust-region and CG iterations.
-- `referee_cost`: the residual-form objective. This column, not each solver's internal cost, is what decides the comparison.
-- `stop`: the stopping reason.
-- `t_gap_ε`: the first time the solver's cost was within ε·|f*| of f*. A `-` means it never got there.
-- `accel_*`: Accel internals (backend, μ, rejected steps, λ_min, certificate).
+**Compare `t_gap_1e-06`, not `total_s`.** The solvers stop at different final accuracies, so `total_s` is not a fair comparison.
 
-**How to compare.** Report **t_ε (e.g. t_gap_1e-06)**, not `total_s`. Accel usually stops at a relative gap of 1e-8 to 1e-7, while TNT stops at 1e-10 to 1e-12. So `total_s` slightly favours Accel.
+## 6. Docker
 
-## 6. Optional: paper inits and kernel microbenchmarks
-
-This section needs the v7bench benchmark changes. Check that `benchmarks/accel_micro_common.hpp` exists. It also uses the repo's own datasets in `examples/data/pgo/`, which ship the paper's initializations (`inits/rank5_init{1..5}.txt`) and results (`results.json`).
-```bash
-bash scripts/accel/run_v7bench.sh 2>&1 | tee v7bench.log          # passes A, B and C below
-PASSES="B C" bash scripts/accel/run_v7bench.sh                     # skip the solver runs
-```
-Output goes to `results/v7bench_<timestamp>/`. These runs use one thread and are pinned to CPU 0 (`PIN_CPU`).
-
-| pass | what | output |
-|---|---|---|
-| A | `benchmark_three_way --init official` on smallGrid3D, sphere2500, torus3D, parking-garage and grid3D (5 paper inits each). The results are checked against `results.json` (formulation 2 = Implicit): f(x0) against `costs[0]`, the final cost, and the iteration count | `official.csv`, `official_vs_results_json.md` |
-| B | `benchmark_schur --accel`: 1000 reps of each kernel (Schur operator, Riemannian HVP, preconditioner, preconditioner + projection) for VarPro and for Accel. Both get the same Y and V. Reports median [p25, p75] plus operator-consistency checks | `micro.csv`, `micro.csv.checks.csv`, `micro.md` |
-| C | `benchmark_precompute --accel`: setup cost of VarPro (implicit precompute vs the rest) and of Accel (extract, reduce, preconditioner), median of 5 runs | `precompute.tsv` |
-
-Notes:
-- Only 4 of the 6 main-table datasets have paper inits. cubicle and rim aren't in the repo.
-- Times in `results.json` come from the paper's 24-core machine. Compare its costs and iteration counts, not its times.
-- In the consistency checks, expect a scale of s = 2 for the Schur operator (VarPro uses Q_s, Accel uses Q_s/2) and s = 1 for the gradient and the HVP, each with a residual near 1e-12. A residual of 1e-6 or more means the two kernels don't compute the same thing, so don't use the timings.
-
-## 7. Docker
-
-Use Docker on a **Linux host**, and build the image **on the machine that runs the timings**, because the code is compiled with `-march=native`. Docker Desktop on macOS or Windows is fine for checking correctness but not for timing.
+Build the image **from this branch, after the patch step in §2**, on the machine that runs the timings (`-march=native`). An image built from `accelerated-varpro-final` contains neither lean TNT nor the setup fix. The base image must be Ubuntu 24.04 if you want the float runs.
 
 ```bash
-# on the host, inside the cloned repo (Section 2), with submodules checked out
-docker build -t sparser-accel:latest .
-bash scripts/accel/fetch_datasets.sh data/se_sync
-mkdir -p results/docker
+docker build -t sparser-accel:v9 .
+docker run --rm --cpuset-cpus="<P-cores>" --entrypoint bash \
+  -v "$PWD/data/se_sync:/data:ro" -v "$PWD/results/docker:/out" \
+  -e G2O_SEARCH=/data -e OUT=/out/v9_run1 -e BLOCKS="main profile forms" \
+  sparser-accel:v9 scripts/accel/35_run_v9.sh
 ```
-The image builds the three benchmarks into `build/bin`. Its **entrypoint is `benchmark_three_way`**, and the frozen v6 settings (§8, with Pass B's `REL_DECREASE_TOL=1e-6`) are baked in as environment variables. Datasets go in `/data` and results in `/out`. **Use a new output directory per run**, because CSVs are appended to.
+The Dockerfile has not been test-built with the v9 changes yet. If it fails, use the bare-metal steps in §2.
 
-```bash
-# Smoke test (dataset shipped in the image)
-docker run --rm sparser-accel:latest \
-  --dataset examples/data/pgo/smallGrid3D/smallGrid3D.pyfg \
-  --rank 5 --seeds 1 --init random --solvers tnt,cpurtr,accel --accel-no-cert
+## 7. Runtime switches
 
-# One dataset by hand. Pass A overrides two baked-in settings:
-docker run --rm -v "$PWD/data/se_sync:/data:ro" -v "$PWD/results/docker:/out" \
-  -e ACCEL_VARPRO_REL_DECREASE_TOL=0 -e ACCEL_VARPRO_CERTIFY=1 sparser-accel:latest \
-  --dataset /data/sphere2500.g2o --rank 5 --seeds 1 --init random --solvers accel \
-  --csv /out/reference_certificate.csv
-# Pass B, with f* = referee_cost from the Pass A row:
-docker run --rm --cpuset-cpus="0,2,4,6" -v "$PWD/data/se_sync:/data:ro" -v "$PWD/results/docker:/out" \
-  sparser-accel:latest \
-  --dataset /data/sphere2500.g2o --rank 5 --seeds 5 --init random \
-  --solvers tnt,cpurtr,accel --accel-no-cert --f-star <f*> --csv /out/timing.csv
+Set by `35_run_v9.sh` (Accel uses the frozen v6 values):
 
-# Full Pass A + Pass B for all 6 datasets (Section 4): the scripts need --entrypoint bash
-docker run --rm --cpuset-cpus="0,2,4,6" --entrypoint bash \
-  -v "$PWD/data/se_sync:/data:ro" -v "$PWD/results/docker:/out" -e OUT=/out/v6_run1 \
-  sparser-accel:latest scripts/accel/reproduce_v6.sh
-
-# Section 6 (paper inits + microbenchmarks)
-docker run --rm --cpuset-cpus="0" --entrypoint bash -v "$PWD/results/docker:/out" \
-  -e OUT=/out/v7bench_run1 sparser-accel:latest scripts/accel/run_v7bench.sh
-```
-`--cpuset-cpus` keeps the run on performance cores; see [§9](#9-timing-hygiene) to choose the CPU numbers.
-
-## 8. Runtime configuration (`ACCEL_VARPRO_*`)
-
-These are the frozen v6 values. `scripts/accel/reproduce_v6.sh` exports all of them.
-
-| variable | v6 value | code default | meaning |
+| variable | value in runs | code default | meaning |
 |---|---|---|---|
-| `ACCEL_VARPRO_GAUGE` | 0 | 0 | 1 pins pose 0's rotation (slower: it clashes with the unpinned preconditioner) |
-| `ACCEL_VARPRO_PTCG_MNORM` | 0 | 0 | trust region in the Euclidean norm (1 = preconditioner M-norm) |
-| `ACCEL_VARPRO_PTCG_MAX_ITERS` | 300 | 300 | pTCG iteration cap per outer step |
-| `ACCEL_VARPRO_PTCG_REL_TOL` | 0 | 0 | lower floor on the pTCG forcing tolerance |
-| `ACCEL_VARPRO_FORCING_MAX` | 0.35 | 0.35 | η_k = min(FORCING_MAX, √‖g_k‖) |
-| `ACCEL_VARPRO_PRECISION_FLOOR` | 100 | 100 | stop when the model decrease is below this × ε_mach·max(1, \|f\|) |
-| `ACCEL_VARPRO_GRAD_TOL` | 1e-6 | 1e-6 | gradient-norm stop (same as TNT) |
-| `ACCEL_VARPRO_REL_DECREASE_TOL` | 1e-6 (Pass B), 0 (Pass A) | 1e-6 | relative-decrease stop (same as TNT) |
-| `ACCEL_VARPRO_SADDLE_ESCAPES` | 2 | 2 | maximum saddle escapes |
-| `ACCEL_VARPRO_CERTIFY` | 1 (Pass A), 0 (Pass B) | 1 | run the dual certificate |
-| `ACCEL_VARPRO_CHOLMOD_LNZ` | **0** | not 0 | factor-size threshold for CHOLMOD supernodal + METIS. 0 forces it. **Set this explicitly**: with the code default, mid-size problems use Eigen's simplicial Cholesky, which was much slower on rim |
-| `OPENBLAS_NUM_THREADS` | 4 | all cores | BLAS threads used for the v6 table |
+| `ACCEL_VARPRO_GAUGE` | 0 | 0 | 1 pins pose 0 (slower) |
+| `ACCEL_VARPRO_PTCG_MNORM` | 0 | 0 | Euclidean trust region |
+| `ACCEL_VARPRO_PTCG_MAX_ITERS` | 300 | 300 | pTCG cap |
+| `ACCEL_VARPRO_PTCG_REL_TOL` | 0 | 0 | floor on the forcing tolerance |
+| `ACCEL_VARPRO_GRAD_TOL` | 1e-6 | 1e-6 | gradient stop |
+| `ACCEL_VARPRO_REL_DECREASE_TOL` | 1e-6 | 1e-6 | relative-decrease stop |
+| `ACCEL_VARPRO_SADDLE_ESCAPES` | 2 | 2 | max saddle escapes |
+| `ACCEL_VARPRO_CHOLMOD_LNZ` | **0** | not 0 | 0 forces CHOLMOD supernodal. **Set it explicitly**: the code default uses Eigen simplicial on mid-size problems, which was much slower on rim |
+| `ACCEL_VARPRO_SETUP_FAST` | 1 (A1), 0 (A0) | 1 | one CHOLMOD analyze, no symmetrize |
+| `ACCEL_VARPRO_PRECOND_FLOAT` | 1 (A2 only) | 0 | single-precision factor (CHOLMOD 5) |
+| `ACCEL_VARPRO_MAX_COND` | not set | 1e8 | κ_max for the regularizer μ |
+| `VARPRO_TNT_LEAN` | 1 (T1–T3) | off | `1` or a list from `pg,hs,obj,hvp,retract,metric` |
+| `VARPRO_TNT_PRECON` | not set | RegChol | `none` / `jacobi` (ablation only) |
+| `VARPRO_TNT_CHOL_MU` | not set | LOBPCG μ | override μ for `--precond chol32/chol64` |
+| `VARPRO_PROFILE` | via `--profile` | off | kernel timers and call counts |
+| `OPENBLAS_NUM_THREADS` | 4 | all cores | BLAS threads |
+| `VARPRO_MAX_COMPUTATION_TIME` | 120 | – | per-run time limit (s) |
 
-Unset `ACCEL_VARPRO_PROFILE`, `ACCEL_VARPRO_TRACE`, `ACCEL_VARPRO_PTCG_LOG` and `VARPRO_MAX_ITERATIONS` for timing runs. Profiling adds overhead.
+The script unsets profiling and trace variables for timing runs. If you run by hand, leave `ACCEL_VARPRO_PROFILE`, `ACCEL_VARPRO_TRACE` and `ACCEL_VARPRO_PTCG_LOG` unset.
 
-## 9. Timing hygiene
+## 8. Timing hygiene
 
-- **Hybrid Intel CPUs** (12th gen and later, e.g. the i5-13420H used for v6) mix P-cores and E-cores. Run on P-cores only: use `taskset -c 0,2,4,6 <cmd>` on bare metal, or `--cpuset-cpus` in Docker. `lscpu --extended` shows which CPU numbers are P-cores (they have the higher MAXMHZ). On most Linux kernels these are the lowest numbers, two hyper-threads per core.
-- Close browsers and IDE indexers. Before pinning, single runs varied by up to 70%.
-- Use a **new CSV / output directory** for each experiment.
-- Report medians over 5 seeds, and t_ε rather than total time (§5).
+- **Hybrid Intel CPUs** (12th gen and later, including i9 desktop/laptop parts) mix P-cores and E-cores. Run on P-cores only, e.g. `taskset -c <P-cores> bash scripts/accel/35_run_v9.sh`.
+  - `lscpu --extended` shows them: P-cores have the higher MAXMHZ and two threads per core.
+  - Pick one thread per P-core. Don't assume the numbering; check it on your machine.
+- `OPENBLAS_NUM_THREADS=4` was used for all reported numbers. I expect more cores to change the comparison only a little, because most of the time goes to sparse triangular solves, which are mostly sequential (not yet measured on a 24-core machine).
+- Close browsers and indexers, use a new output folder per run, and report medians over 5 seeds.
 
-## 10. Troubleshooting
+## 9. Troubleshooting
 
 | symptom | fix |
 |---|---|
-| `uint64_t` / `uint32_t` not declared in `Symbol.h` | configure with `-DCMAKE_CXX_FLAGS="-include cstdint"` |
-| `git submodule update` asks for SSH keys | `git config --global url."https://github.com/".insteadOf git@github.com:` |
-| CMake: `libs/Optimization does not contain a CMakeLists.txt` | the submodules weren't checked out. Run `git submodule update --init --recursive && git apply --directory=libs/Optimization patches/optimization_lean_tnt.patch` |
-| Docker image: `Illegal instruction` | the image was built on a different CPU. Rebuild it on the host that runs it |
-| `AcceleratedVarPro glue not wired; dropping it` | the build isn't from `accelerated-varpro-final` |
-| Pass B gaps look different from the table | check that `--f-star` came from the Pass A run on the **same input file and convention** (§3) |
-| `unknown/incomplete argument` | the flag isn't in the table in §4. `benchmark_three_way` has no `--help` |
+| `uint64_t` not declared in `Symbol.h` | `-DCMAKE_CXX_FLAGS="-include cstdint"` |
+| submodule asks for SSH keys | `git config --global url."https://github.com/".insteadOf git@github.com:` |
+| `libs/Optimization does not contain a CMakeLists.txt` | `git submodule update --init --recursive` |
+| `Solver.cpp`: no member `reuse_cg_hessian_products`, or STPCG argument count error | the Optimization patch is missing: `git -C libs/Optimization apply ../../patches/optimization_lean_tnt.patch` |
+| `git apply` says "patch does not apply" | the submodule is not at the pinned commit `c3e4821`. Run `git submodule update` again, or check `git -C libs/Optimization status` for a patch that is already applied |
+| T3 / A2 fail or print a CHOLMOD single-precision error | CHOLMOD < 5 (Ubuntu 22.04). Skip them: `BLOCKS="main profile forms"` still produces the rest; T3/A2 show as `--` |
+| a dataset is "skipped: no .g2o" | set `G2O_SEARCH` to the folder from §3 |
+| the report shows `--` in a column | that config's CSV or profile log is missing (e.g. `forms` was not run) |
+| parking-garage TNT shows `n.r.` | expected: TNT's CG cap is 80 and it does not reach 1e-6 within the time limit (see docs) |

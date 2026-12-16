@@ -1,0 +1,112 @@
+\documentclass[10pt]{article}
+\usepackage[margin=1.5cm]{geometry}
+\usepackage{amsmath,booktabs,graphicx,enumitem,xcolor}
+\usepackage[hidelinks]{hyperref}
+\setlist{itemsep=1pt,topsep=2pt,leftmargin=1.2em}
+\pagestyle{empty}
+\begin{document}
+\begin{center}
+{\large\bfseries SE(3) PGO on the CPU: ablation and time breakdown of TNT(Implicit) vs.\ AccelVarPro v9}\\[2pt]
+{\small Prathmesh Atkale \quad--\quad December 2026}
+\end{center}
+
+\noindent\textbf{Setup.} Six SE(3) datasets, rank $p=5$, random initialization, 5 seeds (same $x_0$ for every solver),
+stop at $\|\mathrm{grad}\|\le10^{-6}$ or relative decrease $\le10^{-6}$, certificate off.
+Runtime is $t_{10^{-6}}$: setup + solve time until $(f-f^\star)/\max(1,|f^\star|)\le10^{-6}$, with $f^\star$ certified in a
+separate pass; medians over seeds. One laptop (i5-13420H, 4 BLAS threads). n.r.\ = not reached within the stop rule.
+
+\noindent\textbf{Solvers.}
+\emph{Explicit}, \emph{Explicit+VP} and \emph{Implicit} are \texttt{VarPro::solveProblem} with Rosen's TNT (Implicit = the paper's method).
+\emph{TNT lean} is the same Implicit TNT with repeated work removed (no extra $\mathrm{Hess}(x,h)$ for the model decrease,
+$P g$ computed once per point, $Q_sX$ shared by cost and gradient, polar retraction); same algorithm, same iterates.
+\emph{Accel v9} is our Riemannian trust region with preconditioned truncated CG on the same reduced problem
+$Q_s=Q_c-BL_t^{-1}B^\top$, using the row-grouped (Kronecker-reduced) operator and the same regularized-Cholesky preconditioner.
+
+\begin{table}[h]
+\centering
+\caption{Runtime $t_{10^{-6}}$ (s), iterations (outer/inner CG) and improvement factor (solver time / Accel v9 time; $>1$ means Accel is faster).}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{l ccccc ccc cccc}
+\toprule
+& \multicolumn{5}{c}{Runtime (s)} & \multicolumn{3}{c}{Iterations (outer/inner)} & \multicolumn{4}{c}{Improvement factor (X / Accel v9)}\\
+\cmidrule(lr){2-6}\cmidrule(lr){7-9}\cmidrule(lr){10-13}
+Dataset & Explicit & Expl.+VP & Implicit & TNT lean & Accel v9 & Explicit & Implicit & Accel v9 & Explicit & Expl.+VP & Implicit & TNT lean\\
+\midrule
+parking-garage & n.r. & n.r. & n.r. & n.r. & \textbf{7.78} & 500/23559 & 323/12545 & 201/6891 & -- & -- & -- & -- \\
+sphere2500 & 1.29 & 1.01 & 0.528 & 0.427 & \textbf{0.234} & 34/267 & 21/85 & 21/60 & 5.52 & 4.34 & 2.26 & 1.83 \\
+torus3D & 0.802 & 0.699 & 0.588 & 0.423 & \textbf{0.294} & 20/49 & 17/15 & 18/24 & 2.72 & 2.37 & 2.00 & 1.44 \\
+cubicle & 9.97 & 6.34 & 1.88 & 1.4 & \textbf{0.879} & 77/831 & 32/112 & 33/93 & 11.34 & 7.21 & 2.13 & 1.59 \\
+grid3D & 4.84 & 3.18 & 2.25 & 1.75 & \textbf{1.71} & 25/126 & 18/29 & 18/32 & 2.82 & 1.86 & 1.31 & 1.02 \\
+rim & n.r. & n.r. & 8.53 & 7.37 & \textbf{7.11} & 187/5003 & 42/402 & 52/442 & -- & -- & 1.20 & 1.04 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\vspace{-4pt}
+\noindent\textbf{Reading Table 1.}
+\begin{itemize}
+\item Implicit beats Explicit and Explicit+VP on every dataset, as in the paper; Accel v9 is faster again.
+\item \emph{Implicit vs.\ TNT lean} isolates bookkeeping inside TNT (same iterates). \emph{TNT lean vs.\ Accel v9} is what remains:
+a cheaper Hessian--vector product (row-grouped Schur operator) and different truncated-CG settings
+(Accel: cap 300, forcing $\min(0.35,\|g\|^{0.5})$; TNT: cap 80, $\min(0.1,\|g\|^{0.8})$).
+\item parking-garage: TNT stops before $10^{-6}$ because its inner CG hits the cap of 80; with cap 300 TNT also reaches it (v8 ablation), so this row is a settings effect.
+\item grid3D and rim: both solvers spend most of their time in the same Cholesky preconditioner, so the gap is small.
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\caption{Where the time goes (1 seed, timers on). Setup for TNT = \texttt{updateProblemData} (data matrix, LOBPCG for $\|Q\|$, regularized Cholesky, implicit precompute);
+for Accel = reduced problem + preconditioner, with CHOLMOD analyze/factorize shown. Outer = cost + gradient + retraction. $\mu$ = regularizer added to $Q$ in the preconditioner.}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{ll cc c ccc ccc cc c}
+\toprule
+& & \multicolumn{2}{c}{Setup (s)} & & \multicolumn{3}{c}{Hessian--vector products} & \multicolumn{3}{c}{Preconditioner solves} & & & \\
+\cmidrule(lr){3-4}\cmidrule(lr){6-8}\cmidrule(lr){9-11}
+Dataset & Solver & total & analyze/factor & Solve (s) & calls & ms/call & s & calls & ms/call & s & Outer (s) & Other (s) & $\mu$\\
+\midrule
+parking-garage & TNT (paper) & 0.037 & -- & 16.915 & 10463 & 0.84 & 8.779 & 10502 & 0.65 & 6.870 & 0.819 & 0.448 & $\kappa{=}10^6$ \\
+ & TNT lean & 0.036 & -- & 18.326 & 10680 & 0.97 & 10.314 & 10725 & 0.65 & 7.016 & 0.488 & 0.508 & $\kappa{=}10^6$ \\
+ & Accel v9 & 0.037 & 0.003/0.004 & 8.795 & 6956 & 0.53 & 3.673 & 6967 & 0.64 & 4.469 & -- & 0.653 & 6.9e-4 \\
+\addlinespace[2pt]
+sphere2500 & TNT (paper) & 0.057 & -- & 0.546 & 128 & 1.21 & 0.155 & 129 & 2.10 & 0.271 & 0.108 & 0.012 & $\kappa{=}10^6$ \\
+ & TNT lean & 0.059 & -- & 0.440 & 104 & 1.39 & 0.145 & 105 & 2.10 & 0.221 & 0.060 & 0.014 & $\kappa{=}10^6$ \\
+ & Accel v9 & 0.043 & 0.003/0.011 & 0.227 & 65 & 0.77 & 0.050 & 65 & 2.02 & 0.131 & -- & 0.045 & 1.6e-3 \\
+\addlinespace[2pt]
+torus3D & TNT (paper) & 0.150 & -- & 0.521 & 45 & 2.65 & 0.119 & 49 & 4.54 & 0.222 & 0.166 & 0.014 & $\kappa{=}10^6$ \\
+ & TNT lean & 0.149 & -- & 0.343 & 28 & 3.05 & 0.085 & 32 & 4.67 & 0.150 & 0.092 & 0.016 & $\kappa{=}10^6$ \\
+ & Accel v9 & 0.090 & 0.009/0.026 & 0.236 & 26 & 1.58 & 0.041 & 26 & 4.39 & 0.114 & -- & 0.081 & 2.7e-3 \\
+\addlinespace[2pt]
+cubicle & TNT (paper) & 0.114 & -- & 2.205 & 176 & 3.58 & 0.629 & 177 & 6.28 & 1.111 & 0.399 & 0.065 & $\kappa{=}10^6$ \\
+ & TNT lean & 0.130 & -- & 1.728 & 142 & 3.77 & 0.535 & 143 & 6.24 & 0.893 & 0.219 & 0.081 & $\kappa{=}10^6$ \\
+ & Accel v9 & 0.108 & 0.014/0.029 & 1.073 & 95 & 2.13 & 0.202 & 95 & 7.10 & 0.674 & -- & 0.197 & 1.9e-2 \\
+\addlinespace[2pt]
+grid3D & TNT (paper) & 0.484 & -- & 2.756 & 59 & 9.68 & 0.571 & 63 & 25.26 & 1.591 & 0.551 & 0.043 & $\kappa{=}10^6$ \\
+ & TNT lean & 0.480 & -- & 1.327 & 42 & 7.02 & 0.295 & 46 & 17.43 & 0.802 & 0.193 & 0.038 & $\kappa{=}10^6$ \\
+ & Accel v9 & 0.780 & 0.154/0.218 & 1.120 & 39 & 4.84 & 0.189 & 39 & 17.72 & 0.691 & -- & 0.240 & 6.0e-2 \\
+\addlinespace[2pt]
+rim & TNT (paper) & 0.221 & -- & 11.083 & 460 & 8.27 & 3.803 & 459 & 12.68 & 5.819 & 1.085 & 0.376 & $\kappa{=}10^6$ \\
+ & TNT lean & 0.227 & -- & 9.129 & 404 & 7.98 & 3.224 & 403 & 12.16 & 4.900 & 0.602 & 0.403 & $\kappa{=}10^6$ \\
+ & Accel v9 & 0.227 & 0.027/0.064 & 7.773 & 417 & 3.82 & 1.595 & 417 & 12.77 & 5.324 & -- & 0.854 & 1.1e-1 \\
+\addlinespace[2pt]
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\vspace{-4pt}
+\noindent\textbf{Reading Table 2.}
+\begin{itemize}
+\item Per inner CG step both solvers pay one HVP and one preconditioner solve. TNT also pays one extra HVP and one extra
+solve per outer step; TNT lean and Accel do not. Compare \emph{calls}, not ``inner'' counts (TNT does not count the truncating CG step).
+\item The preconditioner is $(Q+\mu I)^{-1}$ with $\mu=\lambda_{\max}(Q)/(\kappa-1)$; TNT uses $\kappa=10^6$, Accel $10^8$.
+Its cost per call is about the same in both solvers; Accel's advantage is in the HVP and in fewer calls.
+\item grid3D is a 3D lattice: $\mathrm{nnz}(L)\approx15\times\mathrm{nnz}(Q)$ (3.5--4$\times$ on the others), so factorization and
+solves dominate for both solvers. Accel v9 runs one CHOLMOD analysis with CHOLMOD's own ordering choice (was AMD + METIS),
+which cut its preconditioner setup by 40--50\%.
+\end{itemize}
+
+\noindent\textbf{Open points.}
+(i) Run Accel with TNT's CG settings in v9 to split the TNT-lean/Accel gap into code vs.\ settings (done in v8: settings $\approx1.03\times$ geo.\ mean, except the cap on parking-garage).
+(ii) parking-garage is very sensitive to $\mu$ (near-null-space of the preconditioned Hessian).
+(iii) A single-precision preconditioner (CHOLMOD $\geq5$) halves factor/solve time on grid3D in TNT with the same iterations; not yet run on this machine.
+(iv) Reproduce on another machine: \texttt{bash 35\_run\_v9.sh} (README in the package).
+\end{document}

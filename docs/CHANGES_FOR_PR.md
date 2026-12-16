@@ -118,7 +118,7 @@ Without them, `VARPRO_TNT_LEAN=hs` cannot work. The other lean parts do not need
 | report | 19–24 (datasets, SE(2) lift, sweep, plots, tables) |
 | v7bench | 25_apply_v7bench.py, 26_check_results_json.py, 27 run, 28_summarize_micro.py |
 | v8 | 29_apply_ablation.py, 30_build_sesync_bench.sh, 31_run_ablation.sh, 32_summarize_ablation.py (v9: fixed reading of solver names with a comma) |
-| v9 | 33_apply_lean_tnt.py, 34_patch_accel_setup.py, 35_run_v9.sh, 36_summarize_v9.py |
+| v9 | 33_apply_lean_tnt.py, 34_patch_accel_setup.py, 35_run_v9.sh, 36_summarize_v9.py, 37_make_nick_report.py |
 
 The repro set for Nick (README, Dockerfile, `scripts/accel/`) is in `accelerated_varpro_repro_readme/`.
 
@@ -132,3 +132,10 @@ The repro set for Nick (README, Dockerfile, `scripts/accel/`) is in `accelerated
 2. **TNT speed-ups:** lean TNT (Problem/Solver) plus the Optimization submodule change, all default off.
 3. **AcceleratedVarPro formulation:** the vendored prototype, adapter, bridge and glue.
 4. **Benchmarks:** three_way, the micro benchmarks and the SE-Sync runner.
+
+## H. 2026-12-16 follow-up (reproducibility)
+- `35_run_v9.sh`: new `forms` block (F_explicit, F_explvarpro), off by default. Use `BLOCKS="main profile forms"`.
+- `37_make_nick_report.py`: `--v8` is now optional and defaults to the `--v9` folder.
+- New `optimization_lean_tnt.patch`: the libs/Optimization change (IterativeSolvers.h + TNT.h, 32+/4-) as a patch against c3e4821. Commit it as `patches/optimization_lean_tnt.patch`.
+- New `README_repo_corrected.md`: repo README for branch `lean-tnt-v9`.
+- Technical doc: `../accelerated_varpro_techdoc/accelerated_varpro_changes.{tex,pdf}`. Suggested repo path: `docs/`.
